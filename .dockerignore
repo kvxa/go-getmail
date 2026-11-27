@@ -3,6 +3,7 @@
 .vscode
 bin
 configs
+AGENTS.md
 Dockerfile
 Makefile
 README.md
