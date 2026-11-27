@@ -12,7 +12,7 @@ A Go daemon that watches, filters, and forwards email between IMAP servers.
 
 ---
 
-`go-getmail` watches source IMAP mailboxes with IMAP `IDLE`, filters messages in two stages, and delivers matching mail to target IMAP servers. The repository layout and documentation follow the [Cookiecutter Data Science (CCDS)](https://cookiecutter-data-science.drivendata.org/) structure. Each mail account runs an isolated worker that moves messages through a four-step pipeline.
+`go-getmail` watches source IMAP mailboxes with IMAP `IDLE`, filters messages in two stages, and delivers matching mail to target IMAP servers. Each mail account runs an isolated worker that moves messages through a four-step pipeline.
 
 ## Features
 

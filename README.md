@@ -12,7 +12,7 @@
 
 ---
 
-`go-getmail` 通过 IMAP `IDLE` 监听源邮箱，按两阶段规则筛选邮件并投递至目标 IMAP 邮箱。仓库目录与文档结构遵循 [Cookiecutter Data Science (CCDS)](https://cookiecutter-data-science.drivendata.org/) 规范。
+`go-getmail` 通过 IMAP `IDLE` 监听源邮箱，按两阶段规则筛选邮件并投递至目标 IMAP 邮箱。
 
 ## 功能概览
 
