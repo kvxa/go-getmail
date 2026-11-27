@@ -1,4 +1,11 @@
 .git
 .github
 .vscode
+bin
+configs
 Dockerfile
+Makefile
+README.md
+README.en.md
+*.yaml
+*.yml

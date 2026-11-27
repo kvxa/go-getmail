@@ -1,0 +1,95 @@
+# go-getmail 示例配置 / Example Configuration
+# 复制为 ./go-getmail.yaml、~/.go-getmail.yaml 或 /etc/go-getmail/go-getmail.yaml 使用
+
+# 全局源端邮件处置默认策略（可被单账号覆盖）
+DeleteSource: false
+ArchiveMailbox: Archive
+ReconnectDelay: 30
+HandleDelay: 5
+PreserveInternalDate: true
+
+# 日志配置（可通过环境变量 LOG_LEVEL 覆盖）
+Logging:
+  Level: info
+
+# Prometheus 指标与健康检查监听地址（可通过环境变量 METRICS_LISTEN_ADDRESS 覆盖）
+Metrics:
+  ListenAddress: ":9090"
+
+# 故障与恢复告警通知（钉钉加签机器人 & Telegram Bot）
+Notify:
+  FailureThreshold: 3
+  CooldownSeconds: 1800
+  DingTalk:
+    WebhookUrl: https://oapi.dingtalk.com/robot/send?access_token=your-access-token
+    Secret: your-signing-secret
+  Telegram:
+    BotToken: your-bot-token
+    ChatId: your-chat-id
+    ApiEndpoint: https://api.telegram.org
+
+# 全局默认第一阶段过滤：IMAP SEARCH 服务端预筛选（可选，单账号可覆盖）
+# Search:
+#   Unseen: true
+#   SinceAge: "168h"
+#   Smaller: 26214400
+
+# 全局默认第二阶段过滤：客户端 YAML 规则链（可选，单账号可覆盖）
+# Filter:
+#   DefaultAction: forward
+
+Accounts:
+  - Name: Work Mail Router
+    HandleDelay: 10
+    DeleteSource: false
+    ArchiveMailbox: Synced
+
+    # 第一阶段：源 IMAP 服务端预筛选（减少不必要的邮件头/正文网络传输）
+    Search:
+      Unseen: true
+      Smaller: 52428800 # 仅处理小于 50MB 的邮件
+
+    # 第二阶段：声明式 YAML 规则链（按顺序匹配第一条命中的规则）
+    Filter:
+      # 未命中任何规则时的默认动作：forward | skip | archive | delete
+      # 设为 skip 即为“白名单转发模式”（未命中邮件保留在源邮箱且不修改未读状态）
+      DefaultAction: skip
+
+      Rules:
+        # 1. 拦截营销/退订类邮件并移入源端 Filtered 文件夹
+        - Name: archive-newsletters
+          Match:
+            Any:
+              - SubjectRegex: "(?i)(unsubscribe|newsletter|推广|退订)"
+              - Headers:
+                  List-Unsubscribe: ""
+          Action: archive
+          ArchiveMailbox: Filtered
+
+        # 2. 将账单与发票路由到目标邮箱的 Finance/Bills 文件夹（不存在会自动创建）
+        - Name: route-bills
+          Match:
+            SubjectRegex: "(?i)(invoice|receipt|账单|发票)"
+          Action: forward
+          TargetMailbox: Finance/Bills
+
+        # 3. 转发来自核心团队或验证码通知到默认目标收件箱
+        - Name: forward-important
+          Match:
+            Any:
+              - From: "@company.example.com"
+              - SubjectRegex: "(验证码|verification code|security alert)"
+          Action: forward
+
+    Source:
+      IMAP:
+        Server: imap-source.example.com:993
+        Username: source-user@example.com
+        Password: your-source-password
+        Mailbox: INBOX
+    Target:
+      IMAP:
+        Server: imap-target.example.com:993
+        Username: target-user@example.com
+        Password: your-target-password
+        Mailbox: INBOX

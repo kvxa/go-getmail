@@ -1,20 +1,22 @@
-FROM golang:alpine as build
-RUN apk --no-cache --update upgrade && apk --no-cache add git build-base
+FROM golang:1.24-alpine AS build
 
-ADD . /go/go-getmail
-WORKDIR /go/go-getmail
+WORKDIR /src
 
-RUN go get
-RUN go build -ldflags="-s -w"
-RUN chmod +x go-getmail
+COPY go.mod go.sum ./
+RUN go mod download
 
-FROM alpine:latest
-RUN apk --no-cache --update upgrade && apk --no-cache add ca-certificates
+COPY cmd ./cmd
+COPY internal ./internal
 
-COPY --from=build /go/go-getmail/go-getmail /usr/local/bin/go-getmail
+RUN CGO_ENABLED=0 go build -trimpath -ldflags="-s -w" -o /out/go-getmail ./cmd/go-getmail
 
-RUN addgroup -g 993 -S serve
-RUN adduser -u 993 -h /data -S -D -G serve serve
+FROM alpine:3.21
+RUN apk --no-cache --update upgrade && apk --no-cache add ca-certificates tzdata
+
+COPY --from=build /out/go-getmail /usr/local/bin/go-getmail
+
+RUN addgroup -g 993 -S serve && \
+    adduser -u 993 -h /data -S -D -G serve serve
 
 WORKDIR /data
 USER serve

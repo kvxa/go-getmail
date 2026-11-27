@@ -1,122 +1,242 @@
-go-getmail
-==========
-This Go program is a simple tool to retrieve and forward e-mails between IMAP servers.
+# go-getmail
 
-[![Build Status](https://travis-ci.org/mback2k/go-getmail.svg?branch=master)](https://travis-ci.org/mback2k/go-getmail)
-[![GoDoc](https://godoc.org/github.com/mback2k/go-getmail?status.svg)](https://godoc.org/github.com/mback2k/go-getmail)
-[![Go Report Card](https://goreportcard.com/badge/github.com/mback2k/go-getmail)](https://goreportcard.com/report/github.com/mback2k/go-getmail)
+跨 IMAP 服务器实时监听、过滤与分拣转发邮件的 Go 守护进程。
 
-Dependencies
-------------
-Special thanks to [@emersion](https://github.com/emersion) for creating and providing
-the following Go libraries that are the main building blocks of this program:
+[![CI](https://github.com/kvxa/go-getmail/actions/workflows/ci.yml/badge.svg)](https://github.com/kvxa/go-getmail/actions/workflows/ci.yml)
+[![Publish Docker image](https://github.com/kvxa/go-getmail/actions/workflows/docker.yml/badge.svg)](https://github.com/kvxa/go-getmail/actions/workflows/docker.yml)
+[![Release](https://img.shields.io/github/v/tag/kvxa/go-getmail?label=release&logo=github)](https://github.com/kvxa/go-getmail/tags)
+[![Go Version](https://img.shields.io/github/go-mod/go-version/kvxa/go-getmail)](go.mod)
+[![License](https://img.shields.io/github/license/kvxa/go-getmail)](LICENSE)
 
-- https://github.com/emersion/go-imap
-- https://github.com/emersion/go-imap-idle
+简体中文 | [English](README.en.md)
 
-Additional dependencies are the following awesome Go libraries:
+---
 
-- https://github.com/spf13/viper
+`go-getmail` 通过 IMAP `IDLE` 监听源邮箱，按两阶段规则筛选邮件并投递至目标 IMAP 邮箱。仓库目录与文档结构遵循 [Cookiecutter Data Science (CCDS)](https://cookiecutter-data-science.drivendata.org/) 规范。
 
-Installation
-------------
-You basically have two options to install this Go program package:
+## 功能概览
 
-1. If you have Go installed and configured on your PATH, just do the following go get inside your GOPATH to get the latest version:
+- 实时监听与冷静期：使用 IMAP `IDLE` 接收源邮箱变动通知，等待 `HandleDelay` 秒后再执行同步，预留源端服务端规则执行时间。
+- 两阶段过滤与分拣：第一阶段通过源端 `IMAP SEARCH` 预筛候选 UID；第二阶段解析邮件头（支持 UTF-8、GBK、GB18030、Big5 等 RFC 2047 编码）并执行 YAML 规则链，支持转发至指定目标文件夹、原位跳过、源端归档或删除。
+- 原位跳过游标：`skip` 动作通过 `BODY.PEEK` 保留源邮件未读状态，并在当前 `UIDVALIDITY` 周期内记录 UID，后续变更不再重复扫描。
+- 自动建夹与回退：目标分拣文件夹或源端归档文件夹不存在时自动创建；源服务器不支持 RFC 6851 `MOVE` 扩展时，自动回退为 `UID COPY + STORE \Deleted + EXPUNGE`。
+- 监控与告警：暴露 Prometheus `/metrics` 及 `/healthz`、`/readyz`、`/health` 探针，支持钉钉加签机器人与 Telegram Bot 故障告警、冷却抑制和恢复通知。
+- 认证协议：支持 IMAP TLS 密码登录，以及基于 `go-modernauth` 与 Home Assistant MQTT 的 XOAUTH2 认证。
 
+## 项目结构
+
+```text
+├── LICENSE                        <- GNU AGPL v3 许可证
+├── Makefile                       <- 构建、测试、静态检查与镜像打包入口
+├── Dockerfile                     <- 多阶段容器构建配置（非 root 运行）
+├── README.md                      <- 简体中文主文档
+├── README.en.md                   <- 英文文档
+├── go.mod                         <- Go 模块定义与依赖版本
+├── go.sum                         <- 依赖校验和锁定文件
+│
+├── .github
+│   └── workflows
+│       ├── ci.yml                 <- 持续集成：静态检查、竞态测试与构建验证
+│       └── docker.yml             <- 容器镜像构建与推送工作流
+│
+├── configs
+│   └── go-getmail.example.yaml    <- 示例配置文件
+│
+├── cmd
+│   └── go-getmail
+│       ├── main.go                <- 程序入口、信号处理与服务编排
+│       └── process_test.go        <- 进程探针与 SIGTERM 退出集成测试
+│
+└── internal
+    ├── config                     <- 配置加载、环境变量绑定、单账号继承与启动校验
+    │   ├── config.go
+    │   └── config_test.go
+    │
+    ├── filter                     <- 两阶段邮件过滤引擎
+    │   ├── search.go              <- 第一阶段：IMAP SearchCriteria 构造与校验
+    │   ├── rule.go                <- 第二阶段：RFC 2047 头解码与 YAML 规则求值
+    │   ├── cursor.go              <- 绑定 UIDVALIDITY 的原位跳过 UID 集合
+    │   └── filter_test.go         <- 搜索条件、编码解码、规则与游标单元测试
+    │
+    ├── mail                       <- IMAP 会话、IDLE 循环与搬运流水线
+    │   ├── account.go             <- 账号原子状态机、防抖计时与重连循环
+    │   ├── imap.go                <- TLS/XOAUTH2 连接、分拣投递与源端清理
+    │   ├── account_notify.go      <- 账号故障计数、冷却抑制与恢复通知
+    │   └── mail_test.go           <- 内存 IMAP 服务端端到端集成测试
+    │
+    ├── notify                     <- 告警通知通道
+    │   ├── notify.go              <- 钉钉加签 Webhook 与 Telegram Bot 客户端
+    │   └── notify_test.go         <- 签名、多通道容错与超时单元测试
+    │
+    └── observability              <- 指标采集与健康探针
+        ├── collector.go           <- Prometheus 采集器
+        ├── health.go              <- /healthz、/readyz、/health 路由实现
+        └── observability_test.go  <- 指标对比与并发读写竞态测试
 ```
-go get -u github.com/mback2k/go-getmail
+
+## 处理流程
+
+每个账号在独立协程内按四步执行：
+
+1. 监听与防抖：收到邮箱更新后启动 `HandleDelay` 计时器，窗口期内的新更新会重置计时器；同步执行期间到达的更新标记为 `pending`，在当前轮次结束后立即补跑。
+2. 服务端预筛（`Search`）：在源邮箱执行 `UID SEARCH`（默认排除 `\Deleted`），并过滤当前 `UIDVALIDITY` 下已记录为 `skip` 的 UID。
+3. 规则求值（`Filter`）：配置了 `Filter` 时，先对候选 UID 拉取 `BODY.PEEK[HEADER]`、`FLAGS` 和 `RFC822.SIZE`，按顺序匹配 `Filter.Rules`，输出每封邮件的处置动作。
+4. 正文投递与源端清理：对命中 `forward` 的 UID 拉取 `BODY.PEEK[]` 并写入目标文件夹，投递成功后按 `DeleteSource` 删除或归档源邮件；其余邮件按规则执行原位跳过、源端归档或删除。
+
+## 安装与运行
+
+本地编译要求 Go `1.24+`：
+
+```bash
+# 编译二进制至 ./bin/go-getmail
+make build
+
+# 或直接通过 Go 工具链安装
+go install github.com/kvxa/go-getmail/cmd/go-getmail@latest
 ```
 
-2. If you do not have Go installed and just want to use a released binary,
-then you can just go ahead and download a pre-compiled Linux amd64 binary from the [Github releases](https://github.com/mback2k/go-getmail/releases).
+复制示例配置并启动进程：
 
-Finally put the go-getmail binary onto your PATH and make sure it is executable.
-
-Configuration
--------------
-The following YAML file is an example configuration with one transfer to be handled:
-
+```bash
+cp configs/go-getmail.example.yaml ./go-getmail.yaml
+./bin/go-getmail ./go-getmail.yaml
 ```
-DeleteSource: true
-ArchiveMailbox: Archive
-ReconnectDelay: 30
-HandleDelay: 5
 
-Metrics:
-  ListenAddress: ":9090"
+未指定配置文件路径参数时，程序依次查找 `/etc/go-getmail/go-getmail.yaml`、`$HOME/.go-getmail/go-getmail.yaml`、`$HOME/go-getmail.yaml` 和 `./go-getmail.yaml`。
 
-Notify:
-  FailureThreshold: 3
-  CooldownSeconds: 1800
-  DingTalk:
-    WebhookUrl: https://oapi.dingtalk.com/robot/send?access_token=your-access-token
-    Secret: your-signing-secret
-  Telegram:
-    BotToken: your-bot-token
-    ChatId: your-chat-id
-    ApiEndpoint: https://api.telegram.org
+使用 Docker 构建并运行容器：
 
+```bash
+docker build -t go-getmail:local .
+
+docker run -d \
+  --name go-getmail \
+  --restart unless-stopped \
+  -p 9090:9090 \
+  -v $(pwd)/go-getmail.yaml:/data/go-getmail.yaml:ro \
+  -e HANDLE_DELAY=5 \
+  go-getmail:local
+```
+
+## 配置说明
+
+完整配置模板见 [go-getmail.example.yaml](configs/go-getmail.example.yaml)。同步与过滤参数均支持在顶层定义全局默认值，并在单个 `Accounts` 条目内覆盖。
+
+### 基础与运行参数
+
+| 参数 | 默认值 | 单账号覆盖 | 环境变量 | 说明 |
+| :--- | :--- | :---: | :--- | :--- |
+| `DeleteSource` | `true` | 支持 | `DELETE_SOURCE` | 转发后删除源邮件；设为 `false` 时移入 `ArchiveMailbox` |
+| `ArchiveMailbox` | `"Archive"` | 支持 | `ARCHIVE_MAILBOX` | 源端归档文件夹名，缺失时自动创建 |
+| `ReconnectDelay` | `30` | 支持 | `RECONNECT_DELAY` | 断线或报错后的重连间隔秒数（下限 `1` 秒） |
+| `HandleDelay` | `5` | 支持 | `HANDLE_DELAY` | 邮箱更新后的等待秒数；设为 `0` 立即处理 |
+| `PreserveInternalDate` | `false` | 支持 | `PRESERVE_INTERNAL_DATE` | 投递时保留源邮件 `INTERNALDATE`；设为 `false` 使用当前时间 |
+| `Search` | 空 | 支持 | - | 第一阶段源端 `IMAP SEARCH` 条件 |
+| `Filter` | 空 | 支持 | - | 第二阶段客户端 YAML 过滤规则链 |
+| `Logging.Level` | `"info"` | 否 | `LOG_LEVEL` | 日志级别：`debug`、`info`、`warn`、`error` |
+| `Metrics.ListenAddress` | 空 | 否 | `METRICS_LISTEN_ADDRESS` | 指标与探针监听地址，如 `":9090"` |
+
+### 告警参数 (`Notify`)
+
+| 参数 | 默认值 | 环境变量 | 说明 |
+| :--- | :--- | :--- | :--- |
+| `Notify.FailureThreshold` | `3` | `NOTIFY_FAILURE_THRESHOLD` | 触发连接失败告警所需的连续失败次数 |
+| `Notify.CooldownSeconds` | `1800` | `NOTIFY_COOLDOWN_SECONDS` | 同类告警最小冷却秒数 |
+| `Notify.DingTalk.WebhookUrl` | 空 | `DINGTALK_WEBHOOK_URL` | 钉钉机器人 Webhook 地址 |
+| `Notify.DingTalk.Secret` | 空 | `DINGTALK_SECRET` | 钉钉机器人 HMAC-SHA256 加签密钥 |
+| `Notify.Telegram.BotToken` | 空 | `TELEGRAM_BOT_TOKEN` | Telegram Bot Token |
+| `Notify.Telegram.ChatId` | 空 | `TELEGRAM_CHAT_ID` | Telegram 目标会话或频道 ID |
+| `Notify.Telegram.ApiEndpoint` | `"https://api.telegram.org"` | `TELEGRAM_API_ENDPOINT` | Telegram Bot API 地址 |
+
+### 过滤规则参数 (`Search` 与 `Filter`)
+
+`Search` 块内所有已配置字段按逻辑与（`AND`）组合生成 `UID SEARCH` 指令：
+- 标志条件：`Unseen`、`Seen`、`Flagged`、`Unflagged`、`Answered`、`Unanswered`、`WithFlags`、`WithoutFlags`
+- 邮件头与文本：`From`、`To`、`Cc`、`Bcc`、`Subject`、`Header`（键值映射）、`Body`、`Text`
+- 体积与时间：`Larger`、`Smaller`（字节数），`SinceAge`（时长如 `"168h"`），`Since`、`Before`（`YYYY-MM-DD` 或 RFC3339）
+
+`Filter.Rules` 从上到下求值，执行首条命中规则的 `Action`；未命中任何规则时执行 `Filter.DefaultAction`（默认 `forward`）：
+- `forward`：投递至规则的 `TargetMailbox`（未指定时使用账号 `Target.IMAP.Mailbox`），投递后按 `DeleteSource` 清理源邮件。
+- `skip`（别名 `ignore`）：源邮件原位保留，记录 UID 至当前 `UIDVALIDITY` 游标集合。
+- `archive`（别名 `move`）：将源邮件移入规则 `ArchiveMailbox`（未指定时使用账号 `ArchiveMailbox`）。
+- `delete`（别名 `drop`、`discard`）：在源端标记 `\Deleted` 并执行 `Expunge`。
+
+单条规则的 `Match` 默认对块内字段取逻辑与（`AND`），可通过 `All`、`Any`、`Not` 嵌套组合：
+- 子串匹配（忽略大小写）：`From`、`To`、`Cc`、`Recipient`（覆盖 `To`、`Cc`、`Bcc`、`Delivered-To`、`X-Original-To`、`Envelope-To`）、`Subject`、`Headers`（值为 `""` 时仅判断该邮件头存在）
+- 正则匹配（Go RE2）：`FromRegex`、`ToRegex`、`RecipientRegex`、`SubjectRegex`、`HeadersRegex`
+- 标志与体积：`HasFlags`、`NotFlags`、`Larger`、`Smaller`
+
+```yaml
 Accounts:
-
-- Name: Test account
-  HandleDelay: 30
-  Source:
-    IMAP:
-      Server: imap-source.example.com:993
-      Username: your-imap-source-username
-      Password: your-imap-source-username
-      Mailbox: your-imap-source-mailbox
-  Target:
-    IMAP:
-      Server: imap-target.example.com:993
-      Username: your-imap-target-username
-      Password: your-imap-target-username
-      Mailbox: your-imap-target-mailbox
+  - Name: Inbox Router
+    DeleteSource: false
+    ArchiveMailbox: Forwarded
+    Search:
+      Unseen: true
+      SinceAge: "168h"
+      Smaller: 26214400
+    Filter:
+      DefaultAction: skip
+      Rules:
+        - Name: drop-spam
+          Match:
+            Headers:
+              X-Spam-Flag: "YES"
+          Action: delete
+        - Name: archive-promotions
+          Match:
+            Any:
+              - Headers:
+                  List-Unsubscribe: ""
+              - SubjectRegex: "(?i)(newsletter|推广|退订)"
+          Action: archive
+          ArchiveMailbox: Promotions
+        - Name: route-bills
+          Match:
+            SubjectRegex: "(?i)(invoice|账单|电子发票)"
+          Action: forward
+          TargetMailbox: Finance/Bills
+        - Name: forward-codes
+          Match:
+            SubjectRegex: "(验证码|verification code|动态口令)"
+          Action: forward
+    Source:
+      IMAP:
+        Server: imap.source.example.com:993
+        Username: user@source.example.com
+        Password: app-password
+        Mailbox: INBOX
+    Target:
+      IMAP:
+        Server: imap.target.example.com:993
+        Username: user@target.example.com
+        Password: app-password
+        Mailbox: INBOX
 ```
 
-You can have multiple accounts handled by repeating the `- Name: ...` section.
-Set `DeleteSource` to `false` to move messages to `ArchiveMailbox` in the
-source mailbox after they have been copied to the target mailbox. These options
-can be overridden with environment variables, for example `DELETE_SOURCE=false`
-or `ARCHIVE_MAILBOX=Archive` when running in Docker.
-`ReconnectDelay` controls how many seconds to wait before reconnecting after an
-IMAP IDLE connection closes, and can be overridden with `RECONNECT_DELAY`.
-`HandleDelay` waits the given seconds after a mailbox update before copying
-messages, so server-side filter rules on the source account can finish first.
-The global default is `5` seconds and can be overridden with `HANDLE_DELAY`.
-Each account may set its own `HandleDelay`; omit it to inherit the global value,
-or set `0` to handle updates immediately. Additional mailbox updates during the
-wait reset the timer. When `Metrics.ListenAddress` is set, the process exposes
-Prometheus metrics at `/metrics` and health endpoints on the same address:
-`/healthz` for liveness, `/readyz` for readiness, and `/health` for a detailed
-JSON status. Readiness is successful only when every account is in
-`connected`, `watching`, or `handling` state. Metrics include numeric
-`mail_account_state` and labeled `mail_account_state_info{state="watching"}`.
-On connect, the first mailbox snapshot only triggers a copy when the mailbox
-already contains messages; empty mailboxes skip that bootstrap run. Mailbox
-updates that arrive while a copy is in progress are queued and handled again
-afterward. Connection failure, recovery, and
-message handling failure notifications can be sent to DingTalk and Telegram
-robots. DingTalk uses `Notify.DingTalk.WebhookUrl` and
-`Notify.DingTalk.Secret`. Telegram uses `Notify.Telegram.BotToken`,
-`Notify.Telegram.ChatId`, and optional `Notify.Telegram.ApiEndpoint` for a
-custom Bot API endpoint. These options can be overridden with
-`DINGTALK_WEBHOOK_URL`, `DINGTALK_SECRET`, `TELEGRAM_BOT_TOKEN`,
-`TELEGRAM_CHAT_ID`, `TELEGRAM_API_ENDPOINT`, `NOTIFY_FAILURE_THRESHOLD`, and
-`NOTIFY_COOLDOWN_SECONDS`.
+## 监控与探针
 
-Save this file in one of the following locations and run `./go-getmail`:
+设置 `Metrics.ListenAddress` 后，HTTP 服务在同一监听地址提供以下接口：
+- `GET /healthz`：存活探针，运行中返回 `200`，停机阶段返回 `503`。
+- `GET /readyz`：就绪探针，全部账号处于 `connected`、`watching` 或 `handling` 状态时返回 `200`，否则返回 `503`。
+- `GET /health`：返回各账号状态与处理计数的 JSON 快照。
+- `GET /metrics`：暴露 `mail_account_state`、`mail_account_state_info`、`mail_account_messages_total` 与 `mail_account_filter_actions_total{name,action}`。
 
-- /etc/go-getmail/go-getmail.yaml
-- $HOME/.go-getmail.yaml
-- $PWD/go-getmail.yaml
+## 开发命令
 
-License
--------
-Copyright (C) 2019  Marc Hoersken <info@marc-hoersken.de>
+```bash
+make help          # 列出全部目标命令
+make fmt           # 格式化 Go 源码
+make vet           # 运行 go vet 静态分析
+make test          # 运行单元与集成测试
+make race          # 开启竞态检测运行全部测试
+make check         # 依次执行 vet 与 race
+make build         # 编译 ./bin/go-getmail
+make docker-build  # 构建本地容器镜像
+```
 
-This software is licensed as described in the file LICENSE, which
-you should have received as part of this software distribution.
+## 致谢与许可证
 
-All trademarks are the property of their respective owners.
+核心 IMAP 协议支持基于 [@emersion](https://github.com/emersion) 的 [`go-imap`](https://github.com/emersion/go-imap) 与 [`go-imap-idle`](https://github.com/emersion/go-imap-idle)，原始项目由 Marc Hoersken（[`mback2k/go-getmail`](https://github.com/mback2k/go-getmail)）创建。
+
+本项目依据 GPLv3 第 13 条兼容条款，整体采用 [GNU Affero General Public License v3.0](LICENSE) 许可证发布。

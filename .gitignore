@@ -1,3 +1,12 @@
-.vscode
-go-getmail
+.vscode/
+.DS_Store
+/go-getmail
+/bin/
+coverage.out
+
+# Ignore local runtime configs while keeping tracked examples & workflows
 *.yaml
+*.yml
+!configs/*.example.yaml
+!.github/workflows/*.yaml
+!.github/workflows/*.yml

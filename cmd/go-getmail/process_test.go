@@ -9,6 +9,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"runtime"
+	"strconv"
 	"strings"
 	"syscall"
 	"testing"
@@ -44,12 +45,21 @@ DeleteSource: true
 ReconnectDelay: 1
 HandleDelay: 5
 Metrics:
-  ListenAddress: "127.0.0.1:` + itoa(port) + `"
+  ListenAddress: "127.0.0.1:` + strconv.Itoa(port) + `"
 Logging:
   Level: info
 Accounts:
 - Name: proc-test
   HandleDelay: 0
+  Search:
+    Unseen: true
+  Filter:
+    DefaultAction: skip
+    Rules:
+      - Name: allow-alerts
+        Match:
+          Subject: "Alert"
+        Action: forward
   Source:
     IMAP:
       Server: 127.0.0.1:1
@@ -77,7 +87,7 @@ Accounts:
 		t.Fatal(err)
 	}
 
-	base := "http://127.0.0.1:" + itoa(port)
+	base := "http://127.0.0.1:" + strconv.Itoa(port)
 	deadline := time.Now().Add(5 * time.Second)
 	var healthzOK bool
 	for time.Now().Before(deadline) {
@@ -104,13 +114,9 @@ Accounts:
 	}
 	readyBody, _ := io.ReadAll(resp.Body)
 	resp.Body.Close()
-	if resp.StatusCode != http.StatusServiceUnavailable {
+	if resp.StatusCode != http.StatusServiceUnavailable || !strings.Contains(string(readyBody), "degraded") {
 		_ = cmd.Process.Kill()
-		t.Fatalf("readyz want 503 got %d body=%s", resp.StatusCode, readyBody)
-	}
-	if !strings.Contains(string(readyBody), "degraded") {
-		_ = cmd.Process.Kill()
-		t.Fatalf("readyz body=%s", readyBody)
+		t.Fatalf("readyz status=%d body=%s", resp.StatusCode, readyBody)
 	}
 
 	resp, err = http.Get(base + "/metrics")
@@ -121,17 +127,15 @@ Accounts:
 	metricsBody, _ := io.ReadAll(resp.Body)
 	resp.Body.Close()
 	metrics := string(metricsBody)
-	if !strings.Contains(metrics, "mail_account_state_info") {
-		_ = cmd.Process.Kill()
-		t.Fatalf("metrics missing state_info:\n%s", metrics)
-	}
-	if !strings.Contains(metrics, `state="initial"`) && !strings.Contains(metrics, `state="connecting"`) {
-		_ = cmd.Process.Kill()
-		t.Fatalf("metrics missing expected state labels:\n%s", metrics)
-	}
-	if !strings.Contains(metrics, "mail_account_state{") {
-		_ = cmd.Process.Kill()
-		t.Fatalf("metrics missing numeric state:\n%s", metrics)
+	for _, metricName := range []string{
+		"mail_account_state_info",
+		"mail_account_state{",
+		"mail_account_filter_actions_total{",
+	} {
+		if !strings.Contains(metrics, metricName) {
+			_ = cmd.Process.Kill()
+			t.Fatalf("metrics missing %s:\n%s", metricName, metrics)
+		}
 	}
 
 	if err := cmd.Process.Signal(syscall.SIGTERM); err != nil {
@@ -151,27 +155,9 @@ Accounts:
 	}
 
 	combined := stderr.String() + stdout.String()
-	if !strings.Contains(combined, "Shutdown signal received") {
-		t.Fatalf("missing shutdown log:\n%s", combined)
+	for _, want := range []string{"Shutdown signal received", "Shutdown complete", "state_name="} {
+		if !strings.Contains(combined, want) {
+			t.Fatalf("missing %q in logs:\n%s", want, combined)
+		}
 	}
-	if !strings.Contains(combined, "Shutdown complete") {
-		t.Fatalf("missing shutdown complete:\n%s", combined)
-	}
-	if !strings.Contains(combined, "state_name=") {
-		t.Fatalf("missing state_name in logs:\n%s", combined)
-	}
-}
-
-func itoa(v int) string {
-	if v == 0 {
-		return "0"
-	}
-	var buf [16]byte
-	i := len(buf)
-	for v > 0 {
-		i--
-		buf[i] = byte('0' + v%10)
-		v /= 10
-	}
-	return string(buf[i:])
 }

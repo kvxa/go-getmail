@@ -1,4 +1,4 @@
-package main
+package notify
 
 import (
 	"bytes"
@@ -15,39 +15,72 @@ import (
 	"time"
 )
 
-type notifier struct {
-	config     *configNotify
+// Config holds external robot alert notification settings.
+type Config struct {
+	FailureThreshold int
+	CooldownSeconds  int
+	DingTalk         *DingTalkConfig
+	Telegram         *TelegramConfig
+}
+
+// DingTalkConfig holds DingTalk custom robot webhook and optional signing secret.
+type DingTalkConfig struct {
+	WebhookUrl string
+	Secret     string
+}
+
+// TelegramConfig holds Telegram Bot API credentials and optional custom endpoint.
+type TelegramConfig struct {
+	BotToken    string
+	ChatId      string
+	ApiEndpoint string
+}
+
+// Notifier dispatches alert messages to configured robot channels.
+type Notifier struct {
+	config     *Config
 	httpClient *http.Client
 }
 
-func newNotifier(config *configNotify) *notifier {
-	if config == nil || (!hasDingTalk(config) && !hasTelegram(config)) {
+// New creates a Notifier, returning nil when no delivery channel is configured.
+func New(cfg *Config) *Notifier {
+	if cfg == nil || (!hasDingTalk(cfg) && !hasTelegram(cfg)) {
 		return nil
 	}
-
-	return &notifier{
-		config: config,
+	return &Notifier{
+		config: cfg,
 		httpClient: &http.Client{
 			Timeout: 10 * time.Second,
 		},
 	}
 }
 
-func (n *notifier) failureThreshold() int {
+// SetHTTPClient overrides the HTTP client (primarily used in tests).
+func (n *Notifier) SetHTTPClient(client *http.Client) {
+	if n != nil && client != nil {
+		n.httpClient = client
+	}
+}
+
+// FailureThreshold returns the consecutive connection failures required before alerting.
+func (n *Notifier) FailureThreshold() int {
 	if n == nil || n.config == nil || n.config.FailureThreshold < 1 {
 		return 3
 	}
 	return n.config.FailureThreshold
 }
 
-func (n *notifier) cooldown() time.Duration {
+// Cooldown returns the minimum interval between repeated alerts of the same kind.
+func (n *Notifier) Cooldown() time.Duration {
 	if n == nil || n.config == nil || n.config.CooldownSeconds < 1 {
 		return 30 * time.Minute
 	}
 	return time.Duration(n.config.CooldownSeconds) * time.Second
 }
 
-func (n *notifier) notify(ctx context.Context, subject, message string) error {
+// Notify sends an alert message to all configured channels. It succeeds if at
+// least one configured channel accepts the notification.
+func (n *Notifier) Notify(ctx context.Context, subject, message string) error {
 	if n == nil {
 		return nil
 	}
@@ -75,16 +108,16 @@ func (n *notifier) notify(ctx context.Context, subject, message string) error {
 	return errors.Join(errs...)
 }
 
-func hasDingTalk(config *configNotify) bool {
-	return config != nil && config.DingTalk != nil && config.DingTalk.WebhookUrl != ""
+func hasDingTalk(cfg *Config) bool {
+	return cfg != nil && cfg.DingTalk != nil && cfg.DingTalk.WebhookUrl != ""
 }
 
-func hasTelegram(config *configNotify) bool {
-	return config != nil && config.Telegram != nil &&
-		config.Telegram.BotToken != "" && config.Telegram.ChatId != ""
+func hasTelegram(cfg *Config) bool {
+	return cfg != nil && cfg.Telegram != nil &&
+		cfg.Telegram.BotToken != "" && cfg.Telegram.ChatId != ""
 }
 
-func (n *notifier) notifyDingTalk(ctx context.Context, subject, message string) error {
+func (n *Notifier) notifyDingTalk(ctx context.Context, subject, message string) error {
 	webhookURL, err := n.signedDingTalkWebhookURL()
 	if err != nil {
 		return err
@@ -130,7 +163,7 @@ func (n *notifier) notifyDingTalk(ctx context.Context, subject, message string) 
 	return nil
 }
 
-func (n *notifier) signedDingTalkWebhookURL() (string, error) {
+func (n *Notifier) signedDingTalkWebhookURL() (string, error) {
 	webhookURL, err := url.Parse(n.config.DingTalk.WebhookUrl)
 	if err != nil {
 		return "", err
@@ -155,7 +188,7 @@ func (n *notifier) signedDingTalkWebhookURL() (string, error) {
 	return webhookURL.String(), nil
 }
 
-func (n *notifier) notifyTelegram(ctx context.Context, subject, message string) error {
+func (n *Notifier) notifyTelegram(ctx context.Context, subject, message string) error {
 	endpoint := n.config.Telegram.ApiEndpoint
 	if endpoint == "" {
 		endpoint = "https://api.telegram.org"
@@ -202,7 +235,8 @@ func (n *notifier) notifyTelegram(ctx context.Context, subject, message string) 
 	return nil
 }
 
-func singleLineError(err error) string {
+// SingleLineError collapses multi-line error messages into a single readable line.
+func SingleLineError(err error) string {
 	if err == nil {
 		return ""
 	}

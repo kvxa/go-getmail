@@ -1,4 +1,4 @@
-package main
+package notify
 
 import (
 	"context"
@@ -14,25 +14,25 @@ import (
 )
 
 func TestNewNotifierNilWithoutChannels(t *testing.T) {
-	if newNotifier(nil) != nil {
+	if New(nil) != nil {
 		t.Fatal("nil config")
 	}
-	if newNotifier(&configNotify{}) != nil {
+	if New(&Config{}) != nil {
 		t.Fatal("empty notify")
 	}
 }
 
 func TestNotifierDefaults(t *testing.T) {
-	n := &notifier{config: &configNotify{}}
-	if n.failureThreshold() != 3 {
-		t.Fatalf("threshold=%d", n.failureThreshold())
+	n := &Notifier{config: &Config{}}
+	if n.FailureThreshold() != 3 {
+		t.Fatalf("threshold=%d", n.FailureThreshold())
 	}
-	if n.cooldown() != 30*time.Minute {
-		t.Fatalf("cooldown=%s", n.cooldown())
+	if n.Cooldown() != 30*time.Minute {
+		t.Fatalf("cooldown=%s", n.Cooldown())
 	}
 	n.config.FailureThreshold = 5
 	n.config.CooldownSeconds = 10
-	if n.failureThreshold() != 5 || n.cooldown() != 10*time.Second {
+	if n.FailureThreshold() != 5 || n.Cooldown() != 10*time.Second {
 		t.Fatal("custom values")
 	}
 }
@@ -60,12 +60,12 @@ func TestNotifyDingTalkAndTelegram(t *testing.T) {
 	}))
 	defer tg.Close()
 
-	n := newNotifier(&configNotify{
-		DingTalk: &configNotifyDingTalk{
+	n := New(&Config{
+		DingTalk: &DingTalkConfig{
 			WebhookUrl: ding.URL + "/robot",
 			Secret:     "secret",
 		},
-		Telegram: &configNotifyTelegram{
+		Telegram: &TelegramConfig{
 			BotToken:    "TOKEN",
 			ChatId:      "42",
 			ApiEndpoint: tg.URL,
@@ -74,9 +74,9 @@ func TestNotifyDingTalkAndTelegram(t *testing.T) {
 	if n == nil {
 		t.Fatal("notifier nil")
 	}
-	n.httpClient = &http.Client{Timeout: 3 * time.Second}
+	n.SetHTTPClient(&http.Client{Timeout: 3 * time.Second})
 
-	if err := n.notify(context.Background(), "subj", "body"); err != nil {
+	if err := n.Notify(context.Background(), "subj", "body"); err != nil {
 		t.Fatal(err)
 	}
 	if dingBody["msgtype"] != "text" {
@@ -95,31 +95,31 @@ func TestNotifyDingTalkAndTelegram(t *testing.T) {
 }
 
 func TestNotifyPartialSuccess(t *testing.T) {
-	okSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	okSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 		_, _ = w.Write([]byte(`{"ok":true}`))
 	}))
 	defer okSrv.Close()
 
-	n := newNotifier(&configNotify{
-		DingTalk: &configNotifyDingTalk{WebhookUrl: "http://127.0.0.1:1/fail"},
-		Telegram: &configNotifyTelegram{
+	n := New(&Config{
+		DingTalk: &DingTalkConfig{WebhookUrl: "http://127.0.0.1:1/fail"},
+		Telegram: &TelegramConfig{
 			BotToken:    "TOKEN",
 			ChatId:      "1",
 			ApiEndpoint: okSrv.URL,
 		},
 	})
-	n.httpClient = &http.Client{Timeout: time.Second}
-	if err := n.notify(context.Background(), "s", "m"); err != nil {
+	n.SetHTTPClient(&http.Client{Timeout: time.Second})
+	if err := n.Notify(context.Background(), "s", "m"); err != nil {
 		t.Fatalf("partial success should return nil: %v", err)
 	}
 }
 
 func TestSingleLineError(t *testing.T) {
-	if singleLineError(nil) != "" {
+	if SingleLineError(nil) != "" {
 		t.Fatal("nil")
 	}
 	err := errors.New("line1\n  line2\tline3")
-	if got := singleLineError(err); got != "line1 line2 line3" {
+	if got := SingleLineError(err); got != "line1 line2 line3" {
 		t.Fatalf("got=%q", got)
 	}
 }
