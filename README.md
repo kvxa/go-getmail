@@ -4,7 +4,7 @@
 
 [![CI](https://github.com/kvxa/go-getmail/actions/workflows/ci.yml/badge.svg)](https://github.com/kvxa/go-getmail/actions/workflows/ci.yml)
 [![Publish Docker image](https://github.com/kvxa/go-getmail/actions/workflows/docker.yml/badge.svg)](https://github.com/kvxa/go-getmail/actions/workflows/docker.yml)
-[![Release](https://img.shields.io/github/v/tag/kvxa/go-getmail?label=release&logo=github)](https://github.com/kvxa/go-getmail/tags)
+[![Release](https://img.shields.io/github/v/release/kvxa/go-getmail?label=release&logo=github)](https://github.com/kvxa/go-getmail/releases)
 [![Go Version](https://img.shields.io/github/go-mod/go-version/kvxa/go-getmail)](go.mod)
 [![License](https://img.shields.io/github/license/kvxa/go-getmail)](LICENSE)
 
@@ -38,7 +38,8 @@
 ├── .github
 │   └── workflows
 │       ├── ci.yml                 <- 持续集成：静态检查、竞态测试与构建验证
-│       └── docker.yml             <- 容器镜像构建与推送工作流
+│       ├── docker.yml             <- 容器镜像构建与推送工作流
+│       └── release.yml            <- 版本发布与二进制打包工作流
 │
 ├── configs
 │   └── go-getmail.example.yaml    <- 示例配置文件
@@ -87,7 +88,7 @@
 
 ## 安装与运行
 
-本地编译要求 Go `1.24+`：
+预编译发布包与容器镜像均支持 `amd64` 与 `arm64` 架构；本地编译要求 Go `1.24+`：
 
 ```bash
 # 编译二进制至 ./bin/go-getmail

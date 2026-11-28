@@ -4,7 +4,7 @@ A Go daemon that watches, filters, and forwards email across IMAP and SMTP serve
 
 [![CI](https://github.com/kvxa/go-getmail/actions/workflows/ci.yml/badge.svg)](https://github.com/kvxa/go-getmail/actions/workflows/ci.yml)
 [![Publish Docker image](https://github.com/kvxa/go-getmail/actions/workflows/docker.yml/badge.svg)](https://github.com/kvxa/go-getmail/actions/workflows/docker.yml)
-[![Release](https://img.shields.io/github/v/tag/kvxa/go-getmail?label=release&logo=github)](https://github.com/kvxa/go-getmail/tags)
+[![Release](https://img.shields.io/github/v/release/kvxa/go-getmail?label=release&logo=github)](https://github.com/kvxa/go-getmail/releases)
 [![Go Version](https://img.shields.io/github/go-mod/go-version/kvxa/go-getmail)](go.mod)
 [![License](https://img.shields.io/github/license/kvxa/go-getmail)](LICENSE)
 
@@ -42,7 +42,8 @@ The repository separates the command entrypoint, internal packages, example conf
 ├── .github
 │   └── workflows
 │       ├── ci.yml                 <- CI workflow for vet, race tests, and binary build
-│       └── docker.yml             <- Multi-tag Docker image build and registry push
+│       ├── docker.yml             <- Multi-tag Docker image build and registry push
+│       └── release.yml            <- Release workflow for archives and checksums
 │
 ├── configs
 │   └── go-getmail.example.yaml    <- Reference configuration file with comments
@@ -91,7 +92,7 @@ Each account runs in its own goroutine and processes updates in four ordered ste
 
 ## Getting Started
 
-You need Go `1.24` or newer to compile `go-getmail` from source on your host. You can also build and run the container image with Docker. Copy the example configuration file before you start the process.
+Prebuilt release archives and container images support both `amd64` and `arm64` architectures. You need Go `1.24` or newer to compile `go-getmail` from source on your host. Copy the example configuration file before you start the process.
 
 1. Compile the binary into `./bin/go-getmail` with `make`, or install it with the `go` command:
 
