@@ -3,6 +3,7 @@ package config
 import (
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 
 	"github.com/kvxa/go-getmail/internal/filter"
@@ -261,5 +262,172 @@ Accounts: []
 `)
 	if _, err := LoadFrom(badSearch); err == nil {
 		t.Fatal("expected conflicting Search flags error")
+	}
+}
+
+func TestLoadFromEnvPlaceholders(t *testing.T) {
+	path := writeTempConfig(t, `
+Rollbar:
+  AccessToken: ${ROLLBAR_TOKEN}
+  Environment: ${ROLLBAR_ENV}
+Broker:
+  URL: tcp://${BROKER_HOST}:1883
+  ClientID: ${BROKER_CLIENT}
+  Username: ${BROKER_USER}
+  Password: ${BROKER_PASS}
+Notify:
+  DingTalk:
+    WebhookUrl: https://oapi.dingtalk.com/robot/send?access_token=${DT_TOKEN}
+    Secret: ${DT_SECRET}
+  Telegram:
+    BotToken: ${TG_TOKEN}
+    ChatId: ${TG_CHAT}
+    ApiEndpoint: ${TG_API}
+Accounts:
+- Name: work
+  Filter:
+    Rules:
+      - Name: regex-with-dollar
+        Match:
+          SubjectRegex: "^Invoice #[0-9]+$"
+        Action: forward
+  Source:
+    IMAP:
+      Server: ${SRC_SERVER}
+      Username: ${SRC_USER}
+      Password: ${SRC_PASS}
+      Mailbox: ${SRC_BOX}
+  Target:
+    IMAP:
+      Server: dst.example.com:993
+      Username: literal$user
+      Password: "p$ss-$${NOT_EXPANDED}-${123}-${TGT_PASS}"
+      Mailbox: INBOX
+`)
+
+	t.Setenv("ROLLBAR_TOKEN", "rb-tok")
+	t.Setenv("ROLLBAR_ENV", "prod")
+	t.Setenv("BROKER_HOST", "mqtt.example.com")
+	t.Setenv("BROKER_CLIENT", "client-1")
+	t.Setenv("BROKER_USER", "mqtt-u")
+	t.Setenv("BROKER_PASS", "mqtt-p")
+	t.Setenv("DT_TOKEN", "dt-tok")
+	t.Setenv("DT_SECRET", "dt-sec")
+	t.Setenv("TG_TOKEN", "tg-tok")
+	t.Setenv("TG_CHAT", "999")
+	t.Setenv("TG_API", "https://tg.example.com")
+	t.Setenv("SRC_SERVER", "src.example.com:993")
+	t.Setenv("SRC_USER", "src@example.com")
+	t.Setenv("SRC_PASS", "s3cr3t$val")
+	t.Setenv("SRC_BOX", "INBOX/Work")
+	t.Setenv("TGT_PASS", "end-secret")
+
+	cfg, err := LoadFrom(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	acc := cfg.Accounts[0]
+	if acc.Source.IMAP.Server != "src.example.com:993" ||
+		acc.Source.IMAP.Username != "src@example.com" ||
+		acc.Source.IMAP.Password != "s3cr3t$val" ||
+		acc.Source.IMAP.Mailbox != "INBOX/Work" {
+		t.Fatalf("unexpected Source.IMAP: %+v", acc.Source.IMAP)
+	}
+	if acc.Target.IMAP.Username != "literal$user" {
+		t.Fatalf("unexpected Target.IMAP.Username: %q", acc.Target.IMAP.Username)
+	}
+	if acc.Target.IMAP.Password != "p$ss-${NOT_EXPANDED}-${123}-end-secret" {
+		t.Fatalf("unexpected Target.IMAP.Password: %q", acc.Target.IMAP.Password)
+	}
+	if cfg.Broker == nil || cfg.Broker.URL != "tcp://mqtt.example.com:1883" ||
+		cfg.Broker.ClientID != "client-1" || cfg.Broker.Username != "mqtt-u" || cfg.Broker.Password != "mqtt-p" {
+		t.Fatalf("unexpected Broker: %+v", cfg.Broker)
+	}
+	if cfg.Rollbar == nil || cfg.Rollbar.AccessToken != "rb-tok" || cfg.Rollbar.Environment != "prod" {
+		t.Fatalf("unexpected Rollbar: %+v", cfg.Rollbar)
+	}
+	if cfg.Notify == nil || cfg.Notify.DingTalk == nil ||
+		cfg.Notify.DingTalk.WebhookUrl != "https://oapi.dingtalk.com/robot/send?access_token=dt-tok" ||
+		cfg.Notify.DingTalk.Secret != "dt-sec" {
+		t.Fatalf("unexpected DingTalk: %+v", cfg.Notify)
+	}
+	if cfg.Notify.Telegram == nil ||
+		cfg.Notify.Telegram.BotToken != "tg-tok" ||
+		cfg.Notify.Telegram.ChatId != "999" ||
+		cfg.Notify.Telegram.ApiEndpoint != "https://tg.example.com" {
+		t.Fatalf("unexpected Telegram: %+v", cfg.Notify.Telegram)
+	}
+	dec := acc.CompiledFilter.Evaluate(filter.ParseMessageMeta(1, 100, nil, []byte("Subject: Invoice #42\r\n\r\n")))
+	if dec.Action != filter.ActionForward {
+		t.Fatalf("regex with $ anchor should still match, got %+v", dec)
+	}
+}
+
+func TestLoadFromEnvPlaceholdersErrorsAndDirectEnvNotDoubleExpanded(t *testing.T) {
+	missingPath := writeTempConfig(t, `
+Accounts:
+- Name: missing-var
+  Source:
+    IMAP:
+      Server: src.example.com:993
+      Username: u
+      Password: ${UNSET_IMAP_PASSWORD_TEST}
+      Mailbox: INBOX
+  Target:
+    IMAP:
+      Server: dst.example.com:993
+      Username: u
+      Password: p
+      Mailbox: INBOX
+`)
+	if _, err := LoadFrom(missingPath); err == nil || !strings.Contains(err.Error(), "UNSET_IMAP_PASSWORD_TEST") {
+		t.Fatalf("expected unset env var error, got: %v", err)
+	}
+
+	t.Setenv("EMPTY_IMAP_PASSWORD_TEST", "")
+	emptyPath := writeTempConfig(t, `
+Accounts:
+- Name: empty-var
+  Source:
+    IMAP:
+      Server: src.example.com:993
+      Username: u
+      Password: ${EMPTY_IMAP_PASSWORD_TEST}
+      Mailbox: INBOX
+  Target:
+    IMAP:
+      Server: dst.example.com:993
+      Username: u
+      Password: p
+      Mailbox: INBOX
+`)
+	if _, err := LoadFrom(emptyPath); err == nil || !strings.Contains(err.Error(), "EMPTY_IMAP_PASSWORD_TEST") {
+		t.Fatalf("expected empty env var error, got: %v", err)
+	}
+
+	t.Setenv("DINGTALK_SECRET", "raw-${NOT_A_PLACEHOLDER}")
+	directEnvPath := writeTempConfig(t, `
+Accounts:
+- Name: ok
+  Source:
+    IMAP:
+      Server: src.example.com:993
+      Username: u
+      Password: p
+      Mailbox: INBOX
+  Target:
+    IMAP:
+      Server: dst.example.com:993
+      Username: u
+      Password: p
+      Mailbox: INBOX
+`)
+	cfg, err := LoadFrom(directEnvPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cfg.Notify == nil || cfg.Notify.DingTalk == nil || cfg.Notify.DingTalk.Secret != "raw-${NOT_A_PLACEHOLDER}" {
+		t.Fatalf("direct env var should not be double-expanded, got: %+v", cfg.Notify)
 	}
 }

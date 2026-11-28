@@ -84,12 +84,12 @@ Accounts:
     Source:
       IMAP:
         Server: imap-source.example.com:993
-        Username: source-user@example.com
-        Password: your-source-password
+        Username: source-user@example.com # 支持 ${ENV_VAR} 占位符从环境变量注入
+        Password: your-source-password    # 例如 ${SOURCE_IMAP_PASSWORD}；字面量 ${ 请写为 $${
         Mailbox: INBOX
     Target:
       IMAP:
         Server: imap-target.example.com:993
         Username: target-user@example.com
-        Password: your-target-password
+        Password: your-target-password    # 例如 ${TARGET_IMAP_PASSWORD}
         Mailbox: INBOX

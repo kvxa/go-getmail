@@ -145,6 +145,32 @@ Read [go-getmail.example.yaml](configs/go-getmail.example.yaml) for a full templ
 | `Notify.Telegram.ChatId` | Empty | No | `TELEGRAM_CHAT_ID` | Destination Telegram chat or channel ID |
 | `Notify.Telegram.ApiEndpoint` | `"https://api.telegram.org"` | No | `TELEGRAM_API_ENDPOINT` | Base URL for the Telegram Bot API |
 
+### Credential Placeholders
+
+You can put `${ENV_VAR}` placeholders in YAML to load secrets from environment variables. This lets you keep `go-getmail.yaml` in Git and store passwords in Docker or Portainer environment variables.
+
+Placeholder expansion applies to these fields:
+
+- `Server`, `Username`, `Password`, and `Mailbox` under `Accounts[].Source.IMAP` and `Accounts[].Target.IMAP`
+- `URL`, `ClientID`, `Username`, and `Password` under `Broker`
+- `AccessToken` and `Environment` under `Rollbar`
+- `Notify.DingTalk` and `Notify.Telegram` fields when the matching direct environment variable is not set
+
+Expansion rules:
+
+- `go-getmail` expands only `${VAR_NAME}` placeholders with valid variable names. Plain `$` characters and `$` regex anchors in filter rules stay unchanged.
+- Write `$${VAR_NAME}` to pass a literal `${VAR_NAME}` value.
+- If a referenced environment variable is unset or empty, `go-getmail` stops with an error at startup.
+
+```yaml
+Source:
+  IMAP:
+    Server: imap.source.example.com:993
+    Username: ${WORK_SRC_USER}
+    Password: ${WORK_SRC_PASSWORD}
+    Mailbox: INBOX
+```
+
 ## Two-Stage Mail Filtering
 
 Stage 1 (`Search`) filters messages on the source IMAP server before `go-getmail` downloads message headers. Unless `WithFlags` includes `\Deleted`, `go-getmail` excludes deleted messages automatically. All populated fields in `Search` combine with logical `AND` inside `UID SEARCH`:

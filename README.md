@@ -148,6 +148,29 @@ docker run -d \
 | `Notify.Telegram.ChatId` | 空 | `TELEGRAM_CHAT_ID` | Telegram 目标会话或频道 ID |
 | `Notify.Telegram.ApiEndpoint` | `"https://api.telegram.org"` | `TELEGRAM_API_ENDPOINT` | Telegram Bot API 地址 |
 
+### 凭据环境变量占位符
+
+以下配置字段支持在 YAML 中使用 `${ENV_VAR}` 占位符从环境变量注入敏感信息，便于将配置文件纳入 Git 管理并在 Docker 或 Portainer 中单独维护凭据：
+
+- `Accounts[].Source.IMAP` 与 `Accounts[].Target.IMAP` 的 `Server`、`Username`、`Password`、`Mailbox`
+- `Broker` 的 `URL`、`ClientID`、`Username`、`Password`
+- `Rollbar` 的 `AccessToken`、`Environment`
+- `Notify.DingTalk` 与 `Notify.Telegram` 的凭据与接口字段（未通过对应全局环境变量覆盖时）
+
+占位符解析规则：
+- 仅展开标准标识符形式的 `${VAR_NAME}`，不影响裸 `$` 字符及过滤规则中的正则锚点。
+- 若密码或字符串本身包含字面量 `${VAR_NAME}`，使用 `$${VAR_NAME}` 转义。
+- 引用的环境变量未设置或为空字符串时，程序启动阶段直接报错退出。
+
+```yaml
+Source:
+  IMAP:
+    Server: imap.source.example.com:993
+    Username: ${WORK_SRC_USER}
+    Password: ${WORK_SRC_PASSWORD}
+    Mailbox: INBOX
+```
+
 ### 过滤规则参数 (`Search` 与 `Filter`)
 
 `Search` 块内所有已配置字段按逻辑与（`AND`）组合生成 `UID SEARCH` 指令：

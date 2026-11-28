@@ -163,6 +163,179 @@ func LoadFrom(configFile string) (*Config, error) {
 	return &cfg, nil
 }
 
+func isEnvVarStart(b byte) bool {
+	return (b >= 'A' && b <= 'Z') || (b >= 'a' && b <= 'z') || b == '_'
+}
+
+func isEnvVarPart(b byte) bool {
+	return isEnvVarStart(b) || (b >= '0' && b <= '9')
+}
+
+func isValidEnvVarName(s string) bool {
+	if len(s) == 0 || !isEnvVarStart(s[0]) {
+		return false
+	}
+	for i := 1; i < len(s); i++ {
+		if !isEnvVarPart(s[i]) {
+			return false
+		}
+	}
+	return true
+}
+
+// expandEnvPlaceholders expands ${VAR_NAME} placeholders using environment variables.
+// Bare $VAR and standalone $ are left untouched so literal $ characters in passwords
+// are preserved. Use $${VAR_NAME} to represent a literal ${VAR_NAME}.
+func expandEnvPlaceholders(field, value string) (string, error) {
+	if !strings.Contains(value, "${") {
+		return value, nil
+	}
+
+	var b strings.Builder
+	b.Grow(len(value))
+
+	for i := 0; i < len(value); {
+		if value[i] == '$' {
+			if i+2 < len(value) && value[i+1] == '$' && value[i+2] == '{' {
+				b.WriteString("${")
+				i += 3
+				continue
+			}
+			if i+1 < len(value) && value[i+1] == '{' {
+				if end := strings.IndexByte(value[i+2:], '}'); end >= 0 {
+					name := value[i+2 : i+2+end]
+					if isValidEnvVarName(name) {
+						envVal, ok := os.LookupEnv(name)
+						if !ok {
+							return "", fmt.Errorf("%s: environment variable %q is not set", field, name)
+						}
+						if envVal == "" {
+							return "", fmt.Errorf("%s: environment variable %q is empty", field, name)
+						}
+						b.WriteString(envVal)
+						i += 2 + end + 1
+						continue
+					}
+				}
+			}
+		}
+		b.WriteByte(value[i])
+		i++
+	}
+
+	return b.String(), nil
+}
+
+func expandField(field string, target *string) error {
+	expanded, err := expandEnvPlaceholders(field, *target)
+	if err != nil {
+		return err
+	}
+	*target = expanded
+	return nil
+}
+
+func expandIMAPConfig(prefix string, imap *IMAPServerConfig) error {
+	fields := []struct {
+		name string
+		ptr  *string
+	}{
+		{prefix + ".Server", &imap.Server},
+		{prefix + ".Username", &imap.Username},
+		{prefix + ".Password", &imap.Password},
+		{prefix + ".Mailbox", &imap.Mailbox},
+	}
+	for _, f := range fields {
+		if err := expandField(f.name, f.ptr); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func expandConfigEnvPlaceholders(cfg *Config) error {
+	for i, acc := range cfg.Accounts {
+		name := acc.Name
+		if name == "" {
+			name = fmt.Sprintf("account-%d", i+1)
+		}
+		if err := expandIMAPConfig(fmt.Sprintf("account %q Source.IMAP", name), &acc.Source.IMAP); err != nil {
+			return err
+		}
+		if err := expandIMAPConfig(fmt.Sprintf("account %q Target.IMAP", name), &acc.Target.IMAP); err != nil {
+			return err
+		}
+	}
+
+	if cfg.Broker != nil {
+		for _, f := range []struct {
+			name string
+			ptr  *string
+		}{
+			{"Broker.URL", &cfg.Broker.URL},
+			{"Broker.ClientID", &cfg.Broker.ClientID},
+			{"Broker.Username", &cfg.Broker.Username},
+			{"Broker.Password", &cfg.Broker.Password},
+		} {
+			if err := expandField(f.name, f.ptr); err != nil {
+				return err
+			}
+		}
+	}
+
+	if cfg.Rollbar != nil {
+		for _, f := range []struct {
+			name string
+			ptr  *string
+		}{
+			{"Rollbar.AccessToken", &cfg.Rollbar.AccessToken},
+			{"Rollbar.Environment", &cfg.Rollbar.Environment},
+		} {
+			if err := expandField(f.name, f.ptr); err != nil {
+				return err
+			}
+		}
+	}
+
+	if cfg.Notify != nil {
+		if cfg.Notify.DingTalk != nil {
+			for _, f := range []struct {
+				name   string
+				envKey string
+				ptr    *string
+			}{
+				{"Notify.DingTalk.WebhookUrl", "DINGTALK_WEBHOOK_URL", &cfg.Notify.DingTalk.WebhookUrl},
+				{"Notify.DingTalk.Secret", "DINGTALK_SECRET", &cfg.Notify.DingTalk.Secret},
+			} {
+				if _, fromEnv := os.LookupEnv(f.envKey); !fromEnv {
+					if err := expandField(f.name, f.ptr); err != nil {
+						return err
+					}
+				}
+			}
+		}
+		if cfg.Notify.Telegram != nil {
+			for _, f := range []struct {
+				name   string
+				envKey string
+				ptr    *string
+			}{
+				{"Notify.Telegram.BotToken", "TELEGRAM_BOT_TOKEN", &cfg.Notify.Telegram.BotToken},
+				{"Notify.Telegram.ChatId", "TELEGRAM_CHAT_ID", &cfg.Notify.Telegram.ChatId},
+				{"Notify.Telegram.ApiEndpoint", "TELEGRAM_API_ENDPOINT", &cfg.Notify.Telegram.ApiEndpoint},
+			} {
+				if _, fromEnv := os.LookupEnv(f.envKey); !fromEnv {
+					if err := expandField(f.name, f.ptr); err != nil {
+						return err
+					}
+				}
+			}
+		}
+	}
+
+	return nil
+}
+
 func normalizeOptionalSections(vpr *viper.Viper, cfg *Config) {
 	if logLevel := vpr.GetString("Logging.Level"); logLevel != "" {
 		if cfg.Logging == nil {
@@ -211,6 +384,9 @@ func normalizeOptionalSections(vpr *viper.Viper, cfg *Config) {
 }
 
 func resolveAndValidate(cfg *Config) error {
+	if err := expandConfigEnvPlaceholders(cfg); err != nil {
+		return err
+	}
 	if err := cfg.Search.Validate(); err != nil {
 		return fmt.Errorf("global %w", err)
 	}
