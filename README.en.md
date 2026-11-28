@@ -169,6 +169,7 @@ Placeholder expansion applies to these fields:
 
 - `Server`, `Username`, `Password`, and `Mailbox` under `Accounts[].Source.IMAP` and `Accounts[].Target.IMAP`
 - `Server`, `Username`, `Password`, and `From` under `Accounts[].Source.SMTP`
+- `DefaultForwardTo` and `Rules[].ForwardTo` under global `Filter` and `Accounts[].Filter`
 - `URL`, `ClientID`, `Username`, and `Password` under `Broker`
 - `AccessToken` and `Environment` under `Rollbar`
 - `Notify.DingTalk` and `Notify.Telegram` fields when the matching direct environment variable is not set

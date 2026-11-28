@@ -170,6 +170,7 @@ docker run -d \
 
 - `Accounts[].Source.IMAP` 与 `Accounts[].Target.IMAP` 的 `Server`、`Username`、`Password`、`Mailbox`
 - `Accounts[].Source.SMTP` 的 `Server`、`Username`、`Password`、`From`
+- 全局 `Filter` 与 `Accounts[].Filter` 的 `DefaultForwardTo`、`Rules[].ForwardTo`
 - `Broker` 的 `URL`、`ClientID`、`Username`、`Password`
 - `Rollbar` 的 `AccessToken`、`Environment`
 - `Notify.DingTalk` 与 `Notify.Telegram` 的凭据与接口字段（未通过对应全局环境变量覆盖时）

@@ -351,11 +351,40 @@ func expandSMTPConfig(prefix string, smtp *SMTPServerConfig) error {
 	return nil
 }
 
+func expandFilterConfig(prefix string, f *filter.FilterConfig) error {
+	if f == nil {
+		return nil
+	}
+	for i := range f.DefaultForwardTo {
+		if err := expandField(fmt.Sprintf("%s.DefaultForwardTo[%d]", prefix, i), &f.DefaultForwardTo[i]); err != nil {
+			return err
+		}
+	}
+	for i := range f.Rules {
+		ruleLabel := strings.TrimSpace(f.Rules[i].Name)
+		if ruleLabel == "" {
+			ruleLabel = fmt.Sprintf("#%d", i+1)
+		}
+		for j := range f.Rules[i].ForwardTo {
+			if err := expandField(fmt.Sprintf("%s.Rules[%s].ForwardTo[%d]", prefix, ruleLabel, j), &f.Rules[i].ForwardTo[j]); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
+}
+
 func expandConfigEnvPlaceholders(cfg *Config) error {
+	if err := expandFilterConfig("global Filter", cfg.Filter); err != nil {
+		return err
+	}
 	for i, acc := range cfg.Accounts {
 		name := acc.Name
 		if name == "" {
 			name = fmt.Sprintf("account-%d", i+1)
+		}
+		if err := expandFilterConfig(fmt.Sprintf("account %q Filter", name), acc.Filter); err != nil {
+			return err
 		}
 		if err := expandIMAPConfig(fmt.Sprintf("account %q Source.IMAP", name), &acc.Source.IMAP); err != nil {
 			return err

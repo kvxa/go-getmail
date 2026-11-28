@@ -283,20 +283,29 @@ Notify:
     BotToken: ${TG_TOKEN}
     ChatId: ${TG_CHAT}
     ApiEndpoint: ${TG_API}
+Filter:
+  DefaultForwardTo:
+    - ${GLOBAL_FWD_TO}
 Accounts:
 - Name: work
   Filter:
+    DefaultForwardTo:
+      - ${ACC_DEFAULT_FWD_TO}
     Rules:
       - Name: regex-with-dollar
         Match:
           SubjectRegex: "^Invoice #[0-9]+$"
         Action: forward
+        ForwardTo:
+          - ${RULE_FWD_TO}
   Source:
     IMAP:
       Server: ${SRC_SERVER}
       Username: ${SRC_USER}
       Password: ${SRC_PASS}
       Mailbox: ${SRC_BOX}
+    SMTP:
+      Server: ${SRC_SMTP_SERVER}
   Target:
     IMAP:
       Server: dst.example.com:993
@@ -316,7 +325,11 @@ Accounts:
 	t.Setenv("TG_TOKEN", "tg-tok")
 	t.Setenv("TG_CHAT", "999")
 	t.Setenv("TG_API", "https://tg.example.com")
+	t.Setenv("GLOBAL_FWD_TO", "global@example.com")
+	t.Setenv("ACC_DEFAULT_FWD_TO", "default@example.com")
+	t.Setenv("RULE_FWD_TO", "rule@example.com")
 	t.Setenv("SRC_SERVER", "src.example.com:993")
+	t.Setenv("SRC_SMTP_SERVER", "smtp.example.com:465")
 	t.Setenv("SRC_USER", "src@example.com")
 	t.Setenv("SRC_PASS", "s3cr3t$val")
 	t.Setenv("SRC_BOX", "INBOX/Work")
@@ -358,9 +371,16 @@ Accounts:
 		cfg.Notify.Telegram.ApiEndpoint != "https://tg.example.com" {
 		t.Fatalf("unexpected Telegram: %+v", cfg.Notify.Telegram)
 	}
+	if cfg.Filter == nil || len(cfg.Filter.DefaultForwardTo) != 1 || cfg.Filter.DefaultForwardTo[0] != "global@example.com" {
+		t.Fatalf("unexpected global Filter.DefaultForwardTo: %+v", cfg.Filter)
+	}
 	dec := acc.CompiledFilter.Evaluate(filter.ParseMessageMeta(1, 100, nil, []byte("Subject: Invoice #42\r\n\r\n")))
-	if dec.Action != filter.ActionForward {
-		t.Fatalf("regex with $ anchor should still match, got %+v", dec)
+	if dec.Action != filter.ActionForward || len(dec.ForwardTo) != 1 || dec.ForwardTo[0] != "rule@example.com" {
+		t.Fatalf("regex with $ anchor should still match and expand ForwardTo, got %+v", dec)
+	}
+	defaultDec := acc.CompiledFilter.Evaluate(filter.ParseMessageMeta(2, 100, nil, []byte("Subject: Other\r\n\r\n")))
+	if defaultDec.Action != filter.ActionForward || len(defaultDec.ForwardTo) != 1 || defaultDec.ForwardTo[0] != "default@example.com" {
+		t.Fatalf("expected expanded DefaultForwardTo, got %+v", defaultDec)
 	}
 }
 
