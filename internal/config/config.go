@@ -2,6 +2,8 @@ package config
 
 import (
 	"fmt"
+	"net"
+	"net/mail"
 	"os"
 	"strings"
 
@@ -44,9 +46,86 @@ type IMAPServerConfig struct {
 	Mailbox  string
 }
 
-// EndpointSourceConfig wraps the source IMAP server and optional source-nested search block.
+// SMTPServerConfig holds connection, authentication, and sender settings for an SMTP endpoint.
+type SMTPServerConfig struct {
+	Server      string
+	Username    string
+	Password    string
+	Provider    string
+	From        string
+	TLSMode     string
+	RewriteFrom bool
+}
+
+// NormalizeSMTPTLSMode maps user-configured SMTP TLS modes onto canonical values.
+func NormalizeSMTPTLSMode(raw string) (string, error) {
+	switch strings.ToLower(strings.TrimSpace(raw)) {
+	case "", "auto":
+		return "auto", nil
+	case "tls", "ssl", "implicit":
+		return "tls", nil
+	case "starttls":
+		return "starttls", nil
+	case "none", "plain":
+		return "none", nil
+	default:
+		return "", fmt.Errorf("invalid Source.SMTP.TLSMode %q (valid: auto, tls, starttls, none)", raw)
+	}
+}
+
+// ResolveSMTPConfig inherits missing credentials from Source.IMAP and validates SMTP settings.
+func ResolveSMTPConfig(imapCfg IMAPServerConfig, smtpCfg SMTPServerConfig) (SMTPServerConfig, error) {
+	tlsMode, err := NormalizeSMTPTLSMode(smtpCfg.TLSMode)
+	if err != nil {
+		return SMTPServerConfig{}, err
+	}
+
+	resolved := SMTPServerConfig{
+		Server:      strings.TrimSpace(smtpCfg.Server),
+		Username:    strings.TrimSpace(smtpCfg.Username),
+		Password:    smtpCfg.Password,
+		Provider:    strings.TrimSpace(smtpCfg.Provider),
+		From:        strings.TrimSpace(smtpCfg.From),
+		TLSMode:     tlsMode,
+		RewriteFrom: smtpCfg.RewriteFrom,
+	}
+	if resolved.Server == "" {
+		return resolved, nil
+	}
+
+	host, port, err := net.SplitHostPort(resolved.Server)
+	if err != nil || strings.TrimSpace(host) == "" || strings.TrimSpace(port) == "" {
+		return SMTPServerConfig{}, fmt.Errorf("Source.SMTP.Server %q must be in host:port format", smtpCfg.Server)
+	}
+
+	if resolved.Username == "" {
+		resolved.Username = strings.TrimSpace(imapCfg.Username)
+	}
+	if resolved.Password == "" && resolved.Provider == "" {
+		resolved.Password = imapCfg.Password
+		resolved.Provider = strings.TrimSpace(imapCfg.Provider)
+	}
+	if resolved.From == "" {
+		resolved.From = resolved.Username
+	}
+	if strings.ContainsAny(resolved.From, "\r\n") {
+		return SMTPServerConfig{}, fmt.Errorf("Source.SMTP.From contains invalid newline characters")
+	}
+	parsedFrom, err := mail.ParseAddress(resolved.From)
+	if err != nil || parsedFrom.Address == "" || !strings.Contains(parsedFrom.Address, "@") {
+		return SMTPServerConfig{}, fmt.Errorf(
+			"Source.SMTP.From %q is not a valid email address (set Source.SMTP.From explicitly when Username is not an email address)",
+			resolved.From,
+		)
+	}
+
+	return resolved, nil
+}
+
+// EndpointSourceConfig wraps the source IMAP/SMTP servers and optional source-nested search block.
 type EndpointSourceConfig struct {
 	IMAP   IMAPServerConfig     `mapstructure:"IMAP"`
+	SMTP   SMTPServerConfig     `mapstructure:"SMTP"`
 	Search *filter.SearchConfig `mapstructure:"Search"`
 }
 
@@ -76,6 +155,7 @@ type AccountConfig struct {
 	EffectiveReconnectDelay       int
 	EffectiveHandleDelay          int
 	EffectivePreserveInternalDate bool
+	EffectiveSMTP                 SMTPServerConfig `mapstructure:"-"`
 	EffectiveSearch               *filter.SearchConfig
 	EffectiveFilter               *filter.FilterConfig
 	CompiledFilter                *filter.Engine `mapstructure:"-"`
@@ -253,6 +333,24 @@ func expandIMAPConfig(prefix string, imap *IMAPServerConfig) error {
 	return nil
 }
 
+func expandSMTPConfig(prefix string, smtp *SMTPServerConfig) error {
+	fields := []struct {
+		name string
+		ptr  *string
+	}{
+		{prefix + ".Server", &smtp.Server},
+		{prefix + ".Username", &smtp.Username},
+		{prefix + ".Password", &smtp.Password},
+		{prefix + ".From", &smtp.From},
+	}
+	for _, f := range fields {
+		if err := expandField(f.name, f.ptr); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
 func expandConfigEnvPlaceholders(cfg *Config) error {
 	for i, acc := range cfg.Accounts {
 		name := acc.Name
@@ -260,6 +358,9 @@ func expandConfigEnvPlaceholders(cfg *Config) error {
 			name = fmt.Sprintf("account-%d", i+1)
 		}
 		if err := expandIMAPConfig(fmt.Sprintf("account %q Source.IMAP", name), &acc.Source.IMAP); err != nil {
+			return err
+		}
+		if err := expandSMTPConfig(fmt.Sprintf("account %q Source.SMTP", name), &acc.Source.SMTP); err != nil {
 			return err
 		}
 		if err := expandIMAPConfig(fmt.Sprintf("account %q Target.IMAP", name), &acc.Target.IMAP); err != nil {
@@ -451,6 +552,22 @@ func resolveAndValidate(cfg *Config) error {
 			return fmt.Errorf("account %q: %w", acc.Name, err)
 		}
 		acc.CompiledFilter = engine
+
+		resolvedSMTP, err := ResolveSMTPConfig(acc.Source.IMAP, acc.Source.SMTP)
+		if err != nil {
+			return fmt.Errorf("account %q: %w", acc.Name, err)
+		}
+		acc.EffectiveSMTP = resolvedSMTP
+
+		if strings.TrimSpace(acc.Source.IMAP.Server) == "" {
+			return fmt.Errorf("account %q: Source.IMAP.Server is required", acc.Name)
+		}
+		if acc.CompiledFilter.NeedsSMTP() && acc.EffectiveSMTP.Server == "" {
+			return fmt.Errorf("account %q: forward rule uses ForwardTo but Source.SMTP.Server is not configured", acc.Name)
+		}
+		if acc.CompiledFilter.NeedsTargetIMAP() && strings.TrimSpace(acc.Target.IMAP.Server) == "" {
+			return fmt.Errorf("account %q: forward action requires Target.IMAP.Server or ForwardTo", acc.Name)
+		}
 	}
 
 	return nil

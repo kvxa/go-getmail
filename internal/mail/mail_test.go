@@ -1,14 +1,19 @@
 package mail
 
 import (
+	"bufio"
 	"bytes"
 	"context"
+	"encoding/base64"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -329,5 +334,490 @@ func TestEndToEndTwoStageSearchAndRuleRouting(t *testing.T) {
 	}
 	if acc.ActionTotal(filter.ActionSkip) != 1 {
 		t.Fatalf("skipped message was re-processed on second handle: skipTotal=%d", acc.ActionTotal(filter.ActionSkip))
+	}
+}
+
+type recordedSMTPMessage struct {
+	AuthMech string
+	AuthUser string
+	MailFrom string
+	RcptTo   []string
+	Data     string
+}
+
+type memorySMTPServer struct {
+	addr      string
+	authMechs string
+	wantUser  string
+	wantPass  string
+
+	mu       sync.Mutex
+	messages []recordedSMTPMessage
+}
+
+func startMemorySMTPServer(t *testing.T, authMechs, wantUser, wantPass string) *memorySMTPServer {
+	t.Helper()
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	srv := &memorySMTPServer{
+		addr:      ln.Addr().String(),
+		authMechs: authMechs,
+		wantUser:  wantUser,
+		wantPass:  wantPass,
+	}
+	go func() {
+		for {
+			conn, err := ln.Accept()
+			if err != nil {
+				return
+			}
+			go srv.handleConn(conn)
+		}
+	}()
+	t.Cleanup(func() {
+		_ = ln.Close()
+	})
+	return srv
+}
+
+func (s *memorySMTPServer) recorded() []recordedSMTPMessage {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	out := make([]recordedSMTPMessage, len(s.messages))
+	copy(out, s.messages)
+	return out
+}
+
+func (s *memorySMTPServer) handleConn(conn net.Conn) {
+	defer func() { _ = conn.Close() }()
+	r := bufio.NewReader(conn)
+	writeLine := func(line string) {
+		_, _ = fmt.Fprintf(conn, "%s\r\n", line)
+	}
+
+	writeLine("220 127.0.0.1 ESMTP test ready")
+
+	var (
+		authed   bool
+		authMech string
+		authUser string
+		mailFrom string
+		rcptTo   []string
+	)
+
+	for {
+		rawLine, err := r.ReadString('\n')
+		if err != nil {
+			return
+		}
+		line := strings.TrimRight(rawLine, "\r\n")
+		upper := strings.ToUpper(line)
+
+		switch {
+		case strings.HasPrefix(upper, "EHLO ") || strings.HasPrefix(upper, "HELO "):
+			writeLine("250-127.0.0.1")
+			if s.authMechs != "" {
+				writeLine("250 AUTH " + s.authMechs)
+			} else {
+				writeLine("250 SIZE 52428800")
+			}
+
+		case strings.HasPrefix(upper, "AUTH PLAIN"):
+			initial := strings.TrimSpace(line[len("AUTH PLAIN"):])
+			if initial == "" {
+				writeLine("334 ")
+				next, err := r.ReadString('\n')
+				if err != nil {
+					return
+				}
+				initial = strings.TrimSpace(next)
+			}
+			decoded, err := base64.StdEncoding.DecodeString(initial)
+			parts := bytes.Split(decoded, []byte{0})
+			if err != nil || len(parts) != 3 || string(parts[1]) != s.wantUser || string(parts[2]) != s.wantPass {
+				writeLine("535 5.7.8 Authentication credentials invalid")
+				continue
+			}
+			authed = true
+			authMech = "PLAIN"
+			authUser = string(parts[1])
+			writeLine("235 2.7.0 Authentication successful")
+
+		case strings.HasPrefix(upper, "AUTH LOGIN"):
+			writeLine("334 " + base64.StdEncoding.EncodeToString([]byte("Username:")))
+			uLine, err := r.ReadString('\n')
+			if err != nil {
+				return
+			}
+			uBytes, uErr := base64.StdEncoding.DecodeString(strings.TrimSpace(uLine))
+			writeLine("334 " + base64.StdEncoding.EncodeToString([]byte("Password:")))
+			pLine, err := r.ReadString('\n')
+			if err != nil {
+				return
+			}
+			pBytes, pErr := base64.StdEncoding.DecodeString(strings.TrimSpace(pLine))
+			if uErr != nil || pErr != nil || string(uBytes) != s.wantUser || string(pBytes) != s.wantPass {
+				writeLine("535 5.7.8 Authentication credentials invalid")
+				continue
+			}
+			authed = true
+			authMech = "LOGIN"
+			authUser = string(uBytes)
+			writeLine("235 2.7.0 Authentication successful")
+
+		case strings.HasPrefix(upper, "MAIL FROM:"):
+			if s.authMechs != "" && !authed {
+				writeLine("530 5.7.0 Authentication required")
+				continue
+			}
+			addr := strings.TrimSpace(line[len("MAIL FROM:"):])
+			mailFrom = strings.Trim(addr, "<>")
+			rcptTo = nil
+			writeLine("250 2.1.0 OK")
+
+		case strings.HasPrefix(upper, "RCPT TO:"):
+			addr := strings.TrimSpace(line[len("RCPT TO:"):])
+			rcptTo = append(rcptTo, strings.Trim(addr, "<>"))
+			writeLine("250 2.1.5 OK")
+
+		case upper == "DATA":
+			writeLine("354 End data with <CR><LF>.<CR><LF>")
+			var dataBuf strings.Builder
+			for {
+				dLine, err := r.ReadString('\n')
+				if err != nil {
+					return
+				}
+				if dLine == ".\r\n" || dLine == ".\n" {
+					break
+				}
+				if strings.HasPrefix(dLine, "..") {
+					dLine = dLine[1:]
+				}
+				dataBuf.WriteString(dLine)
+			}
+			s.mu.Lock()
+			s.messages = append(s.messages, recordedSMTPMessage{
+				AuthMech: authMech,
+				AuthUser: authUser,
+				MailFrom: mailFrom,
+				RcptTo:   append([]string(nil), rcptTo...),
+				Data:     dataBuf.String(),
+			})
+			s.mu.Unlock()
+			mailFrom = ""
+			rcptTo = nil
+			writeLine("250 2.0.0 Queued")
+
+		case upper == "RSET":
+			mailFrom = ""
+			rcptTo = nil
+			writeLine("250 2.0.0 OK")
+
+		case upper == "NOOP":
+			writeLine("250 2.0.0 OK")
+
+		case upper == "QUIT":
+			writeLine("221 2.0.0 Bye")
+			return
+
+		default:
+			writeLine("500 Unrecognized command")
+		}
+	}
+}
+
+func clearMemoryInbox(t *testing.T, addr string) {
+	t.Helper()
+	c, err := client.Dial(addr)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = c.Logout() }()
+	if err := c.Login("username", "password"); err != nil {
+		t.Fatal(err)
+	}
+	st, err := c.Select("INBOX", false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if st.Messages > 0 {
+		seq := new(imap.SeqSet)
+		seq.AddRange(1, st.Messages)
+		_ = c.Store(seq, imap.AddFlags, []interface{}{imap.DeletedFlag}, nil)
+		_ = c.Expunge(nil)
+	}
+}
+
+func TestPrepareSMTPForwardGmailRawLoopAndRewriteFrom(t *testing.T) {
+	fixedNow := time.Date(2026, 11, 28, 3, 0, 0, 0, time.UTC)
+	origRaw := "DKIM-Signature: v=1; a=rsa-sha256; d=vendor.com; s=sel; b=abc123==\r\n" +
+		"From: Billing Team <billing@vendor.com>\r\n" +
+		"To: user@source.example.com\r\n" +
+		"Subject: Receipt #88\r\n" +
+		"MIME-Version: 1.0\r\n" +
+		"Content-Type: text/plain; charset=utf-8\r\n" +
+		"\r\n" +
+		"Exact body bytes preserved.\r\n"
+
+	t.Run("Gmail-style raw redirect preserves original headers and DKIM byte-for-byte", func(t *testing.T) {
+		payload, active, err := PrepareSMTPForward([]byte(origRaw), ForwardBuildOptions{
+			SenderEmail: "user@source.example.com",
+			FromHeader:  "user@source.example.com",
+			Recipients:  []string{"dest@target.example.com", "user@source.example.com"}, // self is filtered out
+			RewriteFrom: false,
+			Now:         fixedNow,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(active) != 1 || active[0] != "dest@target.example.com" {
+			t.Fatalf("active=%v want [dest@target.example.com]", active)
+		}
+		got := string(payload)
+		if !strings.HasSuffix(got, origRaw) {
+			t.Fatalf("expected original RFC 5322 message to remain untouched at suffix, got:\n%s", got)
+		}
+		for _, header := range []string{
+			"Resent-From: user@source.example.com\r\n",
+			"Resent-To: dest@target.example.com\r\n",
+			"X-Forwarded-To: dest@target.example.com\r\n",
+			"X-Forwarded-For: user@source.example.com dest@target.example.com\r\n",
+			"Auto-Submitted: auto-forwarded\r\n",
+		} {
+			if !strings.Contains(got, header) {
+				t.Fatalf("missing prepended header %q in:\n%s", header, got)
+			}
+		}
+
+		// Multi-hop forwarding (dest@target.example.com -> third@final.example.com) succeeds,
+		// while looping back to user@source.example.com is suppressed.
+		hop2Payload, hop2Active, err := PrepareSMTPForward(payload, ForwardBuildOptions{
+			SenderEmail: "dest@target.example.com",
+			Recipients:  []string{"user@source.example.com", "third@final.example.com"},
+			Now:         fixedNow,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(hop2Active) != 1 || hop2Active[0] != "third@final.example.com" || len(hop2Payload) == 0 {
+			t.Fatalf("unexpected multi-hop result: active=%v", hop2Active)
+		}
+	})
+
+	t.Run("RewriteFrom rewrites From while keeping original body and Reply-To", func(t *testing.T) {
+		payload, active, err := PrepareSMTPForward([]byte(origRaw), ForwardBuildOptions{
+			SenderEmail: "user@source.example.com",
+			Recipients:  []string{"dest@target.example.com"},
+			RewriteFrom: true,
+			Now:         fixedNow,
+		})
+		if err != nil || len(active) != 1 {
+			t.Fatalf("err=%v active=%v", err, active)
+		}
+		got := string(payload)
+		if !strings.Contains(got, `From: "Billing Team (billing@vendor.com)" <user@source.example.com>`) {
+			t.Fatalf("expected rewritten From header, got:\n%s", got)
+		}
+		if !strings.Contains(got, "Reply-To: Billing Team <billing@vendor.com>\r\n") {
+			t.Fatalf("expected Reply-To preserving original sender, got:\n%s", got)
+		}
+		if !strings.HasSuffix(got, "\r\n\r\nExact body bytes preserved.\r\n") {
+			t.Fatalf("expected MIME body preserved intact, got:\n%s", got)
+		}
+	})
+}
+
+func TestEndToEndPureSMTPForwardAndSourceActions(t *testing.T) {
+	srcAddr := startMemoryIMAPServer(t)
+	clearMemoryInbox(t, srcAddr)
+	smtpSrv := startMemorySMTPServer(t, "PLAIN LOGIN", "username@source.example.com", "password")
+
+	// 1. OTP code -> Forward via SMTP + SourceAction: keep (stays unread in INBOX, not re-sent on next pass)
+	seedMailboxMessage(t, srcAddr, "INBOX", nil,
+		"From: auth@service.com\r\nTo: username@source.example.com\r\nSubject: Your OTP Code 123456\r\n\r\nCode is 123456.\r\n")
+	// 2. Invoice -> Forward via SMTP + SourceAction: archive to "ForwardedArchive"
+	seedMailboxMessage(t, srcAddr, "INBOX", nil,
+		"From: billing@service.com\r\nTo: username@source.example.com\r\nSubject: Tax Invoice\r\n\r\nAttached invoice.\r\n")
+	// 3. Alert -> Forward via SMTP + SourceAction: delete
+	seedMailboxMessage(t, srcAddr, "INBOX", nil,
+		"From: ops@service.com\r\nTo: username@source.example.com\r\nSubject: Server Alert\r\n\r\nCPU high.\r\n")
+	// 4. Looping message -> Already has X-Forwarded-To: main@target.example.com -> suppressed and kept safely
+	seedMailboxMessage(t, srcAddr, "INBOX", nil,
+		"X-Forwarded-To: main@target.example.com\r\nFrom: auth@service.com\r\nSubject: Your OTP Code Loop\r\n\r\nLoop.\r\n")
+
+	engine, err := filter.NewEngine(&filter.FilterConfig{
+		DefaultAction: "skip",
+		Rules: []filter.RuleConfig{
+			{
+				Name:         "forward-otp-keep",
+				Match:        filter.MatchConfig{Subject: "OTP Code"},
+				Action:       "forward",
+				ForwardTo:    []string{"main@target.example.com"},
+				SourceAction: "keep",
+			},
+			{
+				Name:           "forward-invoice-archive",
+				Match:          filter.MatchConfig{Subject: "Tax Invoice"},
+				Action:         "forward",
+				ForwardTo:      []string{"finance@target.example.com", "audit@target.example.com"},
+				SourceAction:   "archive",
+				ArchiveMailbox: "ForwardedArchive",
+			},
+			{
+				Name:         "forward-alert-delete",
+				Match:        filter.MatchConfig{Subject: "Server Alert"},
+				Action:       "forward",
+				ForwardTo:    []string{"oncall@target.example.com"},
+				SourceAction: "delete",
+			},
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	accCfg := &config.AccountConfig{
+		Name:                    "pure-smtp-e2e",
+		EffectiveDeleteSource:   true,
+		EffectiveArchiveMailbox: "Archive",
+		CompiledFilter:          engine,
+		Source: config.EndpointSourceConfig{
+			IMAP: config.IMAPServerConfig{
+				Server:   srcAddr,
+				Username: "username",
+				Password: "password",
+				Mailbox:  "INBOX",
+			},
+			SMTP: config.SMTPServerConfig{
+				Server:   smtpSrv.addr,
+				Username: "username@source.example.com",
+				TLSMode:  "none",
+			},
+		},
+	}
+
+	acc := NewAccount(context.Background(), accCfg, nil, nil, nil)
+	acc.dialFn = plainDialAndAuth
+
+	// Verify Account.init() succeeds without Target.IMAP and probes Source.SMTP
+	if err := acc.init(); err != nil {
+		t.Fatalf("init failed for pure-SMTP account: %v", err)
+	}
+	_ = acc.close()
+
+	if err := acc.handle(); err != nil {
+		t.Fatalf("first handle failed: %v", err)
+	}
+
+	sent := smtpSrv.recorded()
+	if len(sent) != 3 {
+		t.Fatalf("expected 3 SMTP deliveries (looping message suppressed), got %d", len(sent))
+	}
+	if sent[0].AuthMech != "PLAIN" || sent[0].MailFrom != "username@source.example.com" {
+		t.Fatalf("unexpected envelope/auth on sent[0]: %+v", sent[0])
+	}
+	if !strings.Contains(sent[0].Data, "X-Forwarded-To: main@target.example.com") ||
+		!strings.Contains(sent[0].Data, "From: auth@service.com") {
+		t.Fatalf("expected Gmail-style raw redirect headers on sent[0], got:\n%s", sent[0].Data)
+	}
+	if len(sent[1].RcptTo) != 2 {
+		t.Fatalf("expected 2 RCPT TO addresses for invoice, got %v", sent[1].RcptTo)
+	}
+
+	if acc.MessagesTotal() != 3 || acc.ActionTotal(filter.ActionForward) != 3 {
+		t.Fatalf("forward counters=%d/%d want 3", acc.MessagesTotal(), acc.ActionTotal(filter.ActionForward))
+	}
+
+	// Source INBOX retains kept OTP (#1) + loop-suppressed OTP (#4) = 2 messages
+	if got := countMailboxMessages(t, srcAddr, "INBOX"); got != 2 {
+		t.Fatalf("source INBOX count=%d want 2", got)
+	}
+	// ForwardedArchive receives archived invoice (#2) = 1 message
+	if got := countMailboxMessages(t, srcAddr, "ForwardedArchive"); got != 1 {
+		t.Fatalf("source ForwardedArchive count=%d want 1", got)
+	}
+
+	// Second handle() must not re-send the kept message (#1) or loop-suppressed message (#4)
+	if err := acc.handle(); err != nil {
+		t.Fatalf("second handle failed: %v", err)
+	}
+	if got := len(smtpSrv.recorded()); got != 3 {
+		t.Fatalf("expected no duplicate SMTP sends on second handle, got %d", got)
+	}
+}
+
+func TestEndToEndDualTargetIMAPAndSMTPLoginAuth(t *testing.T) {
+	srcAddr := startMemoryIMAPServer(t)
+	dstAddr := startMemoryIMAPServer(t)
+	clearMemoryInbox(t, srcAddr)
+	clearMemoryInbox(t, dstAddr)
+	smtpSrv := startMemorySMTPServer(t, "LOGIN", "username@source.example.com", "password")
+
+	seedMailboxMessage(t, srcAddr, "INBOX", nil,
+		"From: secops@example.com\r\nSubject: Critical Audit Event\r\n\r\nAudit body.\r\n")
+
+	engine, err := filter.NewEngine(&filter.FilterConfig{
+		DefaultAction: "skip",
+		Rules: []filter.RuleConfig{
+			{
+				Name:          "dual-route",
+				Match:         filter.MatchConfig{Subject: "Critical Audit"},
+				Action:        "forward",
+				TargetMailbox: "SecurityAudit",
+				ForwardTo:     []string{"siem@target.example.com"},
+			},
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	acc := NewAccount(context.Background(), &config.AccountConfig{
+		Name:                  "dual-e2e",
+		EffectiveDeleteSource: true,
+		CompiledFilter:        engine,
+		Source: config.EndpointSourceConfig{
+			IMAP: config.IMAPServerConfig{
+				Server:   srcAddr,
+				Username: "username",
+				Password: "password",
+				Mailbox:  "INBOX",
+			},
+			SMTP: config.SMTPServerConfig{
+				Server:   smtpSrv.addr,
+				Username: "username@source.example.com",
+				TLSMode:  "none",
+			},
+		},
+		Target: config.EndpointTargetConfig{
+			IMAP: config.IMAPServerConfig{
+				Server:   dstAddr,
+				Username: "username",
+				Password: "password",
+				Mailbox:  "INBOX",
+			},
+		},
+	}, nil, nil, nil)
+	acc.dialFn = plainDialAndAuth
+
+	if err := acc.handle(); err != nil {
+		t.Fatalf("dual handle failed: %v", err)
+	}
+
+	sent := smtpSrv.recorded()
+	if len(sent) != 1 || sent[0].AuthMech != "LOGIN" || sent[0].RcptTo[0] != "siem@target.example.com" {
+		t.Fatalf("unexpected SMTP delivery: %+v", sent)
+	}
+	if got := countMailboxMessages(t, dstAddr, "SecurityAudit"); got != 1 {
+		t.Fatalf("target SecurityAudit count=%d want 1", got)
+	}
+	if got := countMailboxMessages(t, srcAddr, "INBOX"); got != 0 {
+		t.Fatalf("source INBOX count=%d want 0 after DeleteSource=true", got)
+	}
+	if acc.MessagesTotal() != 1 {
+		t.Fatalf("MessagesTotal=%d want 1", acc.MessagesTotal())
 	}
 }

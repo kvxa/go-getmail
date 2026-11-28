@@ -431,3 +431,108 @@ Accounts:
 		t.Fatalf("direct env var should not be double-expanded, got: %+v", cfg.Notify)
 	}
 }
+
+func TestLoadFromPureSMTPInheritanceAndValidation(t *testing.T) {
+	t.Setenv("SMTP_SERVER_TEST", "smtp.source.example.com:465")
+	pureSMTPPath := writeTempConfig(t, `
+Accounts:
+- Name: pure-smtp
+  Filter:
+    DefaultAction: skip
+    Rules:
+      - Name: auto-forward-codes
+        Match:
+          Subject: "Code"
+        Action: forward
+        ForwardTo:
+          - dest@target.example.com
+        SourceAction: keep
+  Source:
+    IMAP:
+      Server: imap.source.example.com:993
+      Username: sender@source.example.com
+      Password: app-secret
+      Mailbox: INBOX
+    SMTP:
+      Server: ${SMTP_SERVER_TEST}
+`)
+
+	cfg, err := LoadFrom(pureSMTPPath)
+	if err != nil {
+		t.Fatalf("pure-smtp config should load without Target.IMAP: %v", err)
+	}
+	acc := cfg.Accounts[0]
+	if acc.EffectiveSMTP.Server != "smtp.source.example.com:465" ||
+		acc.EffectiveSMTP.Username != "sender@source.example.com" ||
+		acc.EffectiveSMTP.Password != "app-secret" ||
+		acc.EffectiveSMTP.From != "sender@source.example.com" ||
+		acc.EffectiveSMTP.TLSMode != "auto" {
+		t.Fatalf("unexpected EffectiveSMTP: %+v", acc.EffectiveSMTP)
+	}
+
+	missingSMTP := writeTempConfig(t, `
+Accounts:
+- Name: missing-smtp
+  Filter:
+    DefaultAction: skip
+    Rules:
+      - Name: needs-smtp
+        Match:
+          Subject: "Code"
+        Action: forward
+        ForwardTo:
+          - dest@target.example.com
+  Source:
+    IMAP:
+      Server: imap.source.example.com:993
+      Username: sender@source.example.com
+      Password: p
+      Mailbox: INBOX
+`)
+	if _, err := LoadFrom(missingSMTP); err == nil || !strings.Contains(err.Error(), "Source.SMTP.Server") {
+		t.Fatalf("expected missing Source.SMTP.Server error, got: %v", err)
+	}
+
+	missingTarget := writeTempConfig(t, `
+Accounts:
+- Name: missing-target
+  Source:
+    IMAP:
+      Server: imap.source.example.com:993
+      Username: sender@source.example.com
+      Password: p
+      Mailbox: INBOX
+`)
+	if _, err := LoadFrom(missingTarget); err == nil || !strings.Contains(err.Error(), "Target.IMAP.Server or ForwardTo") {
+		t.Fatalf("expected missing Target.IMAP.Server or ForwardTo error, got: %v", err)
+	}
+
+	nonEmailUser := writeTempConfig(t, `
+Accounts:
+- Name: non-email-login
+  Filter:
+    DefaultAction: skip
+    Rules:
+      - Name: fwd
+        Match:
+          Subject: "Hi"
+        Action: forward
+        ForwardTo:
+          - dest@target.example.com
+  Source:
+    IMAP:
+      Server: imap.source.example.com:993
+      Username: localuser
+      Password: p
+      Mailbox: INBOX
+    SMTP:
+      Server: smtp.source.example.com:587
+`)
+	if _, err := LoadFrom(nonEmailUser); err == nil || !strings.Contains(err.Error(), "Source.SMTP.From") {
+		t.Fatalf("expected Source.SMTP.From validation error, got: %v", err)
+	}
+
+	if _, err := LoadFrom(filepath.Join("..", "..", "configs", "go-getmail.example.yaml")); err != nil {
+		t.Fatalf("configs/go-getmail.example.yaml failed validation: %v", err)
+	}
+}

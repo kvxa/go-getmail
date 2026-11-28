@@ -73,12 +73,19 @@ Accounts:
           Action: forward
           TargetMailbox: Finance/Bills
 
-        # 3. 转发来自核心团队或验证码通知到默认目标收件箱
+        # 3. 通过当前邮箱 SMTP 原样自动转发验证码邮件，并在源收件箱保留未读原件
+        - Name: smtp-forward-codes
+          Match:
+            SubjectRegex: "(验证码|verification code|security alert)"
+          Action: forward
+          ForwardTo:
+            - notify-target@example.com
+          SourceAction: keep # 可选 keep | archive | delete；省略时沿用账号 DeleteSource
+
+        # 4. 转发来自核心团队的邮件到默认目标 IMAP 收件箱
         - Name: forward-important
           Match:
-            Any:
-              - From: "@company.example.com"
-              - SubjectRegex: "(验证码|verification code|security alert)"
+            From: "@company.example.com"
           Action: forward
 
     Source:
@@ -87,6 +94,12 @@ Accounts:
         Username: source-user@example.com # 支持 ${ENV_VAR} 占位符从环境变量注入
         Password: your-source-password    # 例如 ${SOURCE_IMAP_PASSWORD}；字面量 ${ 请写为 $${
         Mailbox: INBOX
+      # 可选：配置当前邮箱 SMTP 后，规则可通过 ForwardTo 原样自动转发邮件（若仅用 SMTP 转发可省略下方 Target 块）
+      SMTP:
+        Server: smtp-source.example.com:465 # 端口 465 默认隐式 TLS，587 等端口默认 STARTTLS
+        # Username / Password / Provider / From 省略时自动复用 Source.IMAP 凭据与邮箱地址
+        # TLSMode: auto                     # auto | tls | starttls | none
+        # RewriteFrom: false                # 设为 true 时改写 From 为当前邮箱并写入 Reply-To
     Target:
       IMAP:
         Server: imap-target.example.com:993

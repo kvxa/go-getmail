@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"io"
 	"mime"
+	"net/mail"
 	"net/textproto"
 	"regexp"
 	"slices"
@@ -41,10 +42,71 @@ func NormalizeAction(raw string) (Action, error) {
 	}
 }
 
+// SourceAction represents how a source message is handled after a forward action succeeds.
+type SourceAction string
+
+const (
+	SourceActionDefault SourceAction = ""
+	SourceActionKeep    SourceAction = "keep"
+	SourceActionArchive SourceAction = "archive"
+	SourceActionDelete  SourceAction = "delete"
+)
+
+// NormalizeSourceAction maps user-friendly post-forward source disposition aliases onto canonical values.
+func NormalizeSourceAction(raw string) (SourceAction, error) {
+	switch strings.ToLower(strings.TrimSpace(raw)) {
+	case "":
+		return SourceActionDefault, nil
+	case "keep", "retain", "skip":
+		return SourceActionKeep, nil
+	case "archive", "move":
+		return SourceActionArchive, nil
+	case "delete", "drop", "discard":
+		return SourceActionDelete, nil
+	default:
+		return "", fmt.Errorf("unknown SourceAction %q (valid: keep, archive, delete)", raw)
+	}
+}
+
+// NormalizeRecipients validates, extracts, and deduplicates RFC 5322 recipient email addresses.
+func NormalizeRecipients(rawAddrs []string) ([]string, error) {
+	if len(rawAddrs) == 0 {
+		return nil, nil
+	}
+	out := make([]string, 0, len(rawAddrs))
+	seen := make(map[string]struct{}, len(rawAddrs))
+	for _, raw := range rawAddrs {
+		if strings.ContainsAny(raw, "\r\n") {
+			return nil, fmt.Errorf("recipient %q contains invalid newline characters", raw)
+		}
+		trimmed := strings.TrimSpace(raw)
+		if trimmed == "" {
+			return nil, fmt.Errorf("recipient address cannot be empty")
+		}
+		parsed, err := mail.ParseAddress(trimmed)
+		if err != nil || parsed.Address == "" {
+			return nil, fmt.Errorf("invalid recipient email address %q", raw)
+		}
+		at := strings.LastIndexByte(parsed.Address, '@')
+		if at <= 0 || at == len(parsed.Address)-1 {
+			return nil, fmt.Errorf("invalid recipient email address %q", raw)
+		}
+		key := strings.ToLower(parsed.Address)
+		if _, exists := seen[key]; exists {
+			continue
+		}
+		seen[key] = struct{}{}
+		out = append(out, parsed.Address)
+	}
+	return out, nil
+}
+
 // FilterConfig defines client-side declarative routing and filtering rules.
 type FilterConfig struct {
 	DefaultAction         string
 	DefaultTargetMailbox  string
+	DefaultForwardTo      []string
+	DefaultSourceAction   string
 	DefaultArchiveMailbox string
 	Rules                 []RuleConfig
 }
@@ -57,6 +119,8 @@ func (f *FilterConfig) IsEmpty() bool {
 	return len(f.Rules) == 0 &&
 		strings.TrimSpace(f.DefaultAction) == "" &&
 		strings.TrimSpace(f.DefaultTargetMailbox) == "" &&
+		len(f.DefaultForwardTo) == 0 &&
+		strings.TrimSpace(f.DefaultSourceAction) == "" &&
 		strings.TrimSpace(f.DefaultArchiveMailbox) == ""
 }
 
@@ -66,6 +130,8 @@ type RuleConfig struct {
 	Match          MatchConfig
 	Action         string
 	TargetMailbox  string
+	ForwardTo      []string
+	SourceAction   string
 	ArchiveMailbox string
 }
 
@@ -212,6 +278,8 @@ type Decision struct {
 	Action         Action
 	RuleName       string
 	TargetMailbox  string
+	ForwardTo      []string
+	SourceAction   SourceAction
 	ArchiveMailbox string
 }
 
@@ -219,6 +287,8 @@ type Decision struct {
 type Engine struct {
 	defaultAction         Action
 	defaultTargetMailbox  string
+	defaultForwardTo      []string
+	defaultSourceAction   SourceAction
 	defaultArchiveMailbox string
 	rules                 []compiledRule
 }
@@ -228,6 +298,8 @@ type compiledRule struct {
 	matcher        compiledMatcher
 	action         Action
 	targetMailbox  string
+	forwardTo      []string
+	sourceAction   SourceAction
 	archiveMailbox string
 }
 
@@ -263,6 +335,16 @@ func NewEngine(cfg *FilterConfig) (*Engine, error) {
 	if err != nil {
 		return nil, fmt.Errorf("filter DefaultAction: %w", err)
 	}
+	defaultForwardTo, err := NormalizeRecipients(cfg.DefaultForwardTo)
+	if err != nil {
+		return nil, fmt.Errorf("filter DefaultForwardTo: %w", err)
+	}
+	defaultSourceAction, err := NormalizeSourceAction(cfg.DefaultSourceAction)
+	if err != nil {
+		return nil, fmt.Errorf("filter DefaultSourceAction: %w", err)
+	}
+	defaultTargetMailbox := strings.TrimSpace(cfg.DefaultTargetMailbox)
+	defaultArchiveMailbox := strings.TrimSpace(cfg.DefaultArchiveMailbox)
 
 	compiled := make([]compiledRule, 0, len(cfg.Rules))
 	for i, r := range cfg.Rules {
@@ -277,6 +359,37 @@ func NewEngine(cfg *FilterConfig) (*Engine, error) {
 		if err != nil {
 			return nil, fmt.Errorf("filter rule %q: %w", name, err)
 		}
+		forwardTo, err := NormalizeRecipients(r.ForwardTo)
+		if err != nil {
+			return nil, fmt.Errorf("filter rule %q ForwardTo: %w", name, err)
+		}
+		sourceAction, err := NormalizeSourceAction(r.SourceAction)
+		if err != nil {
+			return nil, fmt.Errorf("filter rule %q: %w", name, err)
+		}
+		targetMailbox := strings.TrimSpace(r.TargetMailbox)
+		archiveMailbox := strings.TrimSpace(r.ArchiveMailbox)
+
+		if action != ActionForward {
+			if len(forwardTo) > 0 {
+				return nil, fmt.Errorf("filter rule %q: ForwardTo is only valid when Action is forward", name)
+			}
+			if sourceAction != SourceActionDefault {
+				return nil, fmt.Errorf("filter rule %q: SourceAction is only valid when Action is forward", name)
+			}
+		} else {
+			if targetMailbox == "" && len(forwardTo) == 0 {
+				targetMailbox = defaultTargetMailbox
+				forwardTo = slices.Clone(defaultForwardTo)
+			}
+			if sourceAction == SourceActionDefault {
+				sourceAction = defaultSourceAction
+			}
+		}
+		if archiveMailbox == "" {
+			archiveMailbox = defaultArchiveMailbox
+		}
+
 		matcher, err := compileMatcher(r.Match)
 		if err != nil {
 			return nil, fmt.Errorf("filter rule %q: %w", name, err)
@@ -285,17 +398,53 @@ func NewEngine(cfg *FilterConfig) (*Engine, error) {
 			name:           name,
 			matcher:        matcher,
 			action:         action,
-			targetMailbox:  strings.TrimSpace(r.TargetMailbox),
-			archiveMailbox: strings.TrimSpace(r.ArchiveMailbox),
+			targetMailbox:  targetMailbox,
+			forwardTo:      forwardTo,
+			sourceAction:   sourceAction,
+			archiveMailbox: archiveMailbox,
 		})
 	}
 
 	return &Engine{
 		defaultAction:         defaultAction,
-		defaultTargetMailbox:  strings.TrimSpace(cfg.DefaultTargetMailbox),
-		defaultArchiveMailbox: strings.TrimSpace(cfg.DefaultArchiveMailbox),
+		defaultTargetMailbox:  defaultTargetMailbox,
+		defaultForwardTo:      defaultForwardTo,
+		defaultSourceAction:   defaultSourceAction,
+		defaultArchiveMailbox: defaultArchiveMailbox,
 		rules:                 compiled,
 	}, nil
+}
+
+// NeedsSMTP reports whether any forward path in the Engine delivers via SMTP.
+func (e *Engine) NeedsSMTP() bool {
+	if e == nil {
+		return false
+	}
+	if e.defaultAction == ActionForward && len(e.defaultForwardTo) > 0 {
+		return true
+	}
+	for _, r := range e.rules {
+		if r.action == ActionForward && len(r.forwardTo) > 0 {
+			return true
+		}
+	}
+	return false
+}
+
+// NeedsTargetIMAP reports whether any forward path in the Engine delivers to Target.IMAP.
+func (e *Engine) NeedsTargetIMAP() bool {
+	if e == nil {
+		return true
+	}
+	if e.defaultAction == ActionForward && (e.defaultTargetMailbox != "" || len(e.defaultForwardTo) == 0) {
+		return true
+	}
+	for _, r := range e.rules {
+		if r.action == ActionForward && (r.targetMailbox != "" || len(r.forwardTo) == 0) {
+			return true
+		}
+	}
+	return false
 }
 
 func compileMatcher(cfg MatchConfig) (compiledMatcher, error) {
@@ -410,6 +559,8 @@ func (e *Engine) Evaluate(meta MessageMeta) Decision {
 				Action:         r.action,
 				RuleName:       r.name,
 				TargetMailbox:  r.targetMailbox,
+				ForwardTo:      slices.Clone(r.forwardTo),
+				SourceAction:   r.sourceAction,
 				ArchiveMailbox: r.archiveMailbox,
 			}
 		}
@@ -418,6 +569,8 @@ func (e *Engine) Evaluate(meta MessageMeta) Decision {
 		Action:         e.defaultAction,
 		RuleName:       "default",
 		TargetMailbox:  e.defaultTargetMailbox,
+		ForwardTo:      slices.Clone(e.defaultForwardTo),
+		SourceAction:   e.defaultSourceAction,
 		ArchiveMailbox: e.defaultArchiveMailbox,
 	}
 }

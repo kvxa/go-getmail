@@ -3,6 +3,7 @@ package mail
 import (
 	"context"
 	"errors"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -10,7 +11,10 @@ import (
 	mqtt "github.com/eclipse/paho.mqtt.golang"
 	idle "github.com/emersion/go-imap-idle"
 	client "github.com/emersion/go-imap/client"
+	"github.com/mback2k/go-modernauth"
+	"github.com/mback2k/go-modernauth/hassmqtt"
 	log "github.com/sirupsen/logrus"
+	"golang.org/x/oauth2"
 
 	"github.com/kvxa/go-getmail/internal/config"
 	"github.com/kvxa/go-getmail/internal/filter"
@@ -78,6 +82,7 @@ type Account struct {
 	PreserveInternalDate bool
 
 	Source fetchSource
+	SMTP   SMTPConn
 	Target fetchTarget
 
 	searchCfg    *filter.SearchConfig
@@ -99,7 +104,10 @@ type Account struct {
 	lastHandleWarn  time.Time
 	mqttopts        *mqtt.ClientOptions
 	mqttlock        *sync.Mutex
+	tokenMu         sync.Mutex
+	tokenSources    map[string]oauth2.TokenSource
 	dialFn          DialFunc
+	smtpDialFn      SMTPDialFunc
 }
 
 type messageHandlingError struct {
@@ -122,6 +130,15 @@ func NewAccount(
 	mqttopts *mqtt.ClientOptions,
 	mqttlock *sync.Mutex,
 ) *Account {
+	smtpCfg := cfg.EffectiveSMTP
+	if smtpCfg.Server == "" && strings.TrimSpace(cfg.Source.SMTP.Server) != "" {
+		if resolved, err := config.ResolveSMTPConfig(cfg.Source.IMAP, cfg.Source.SMTP); err == nil {
+			smtpCfg = resolved
+		} else {
+			smtpCfg = cfg.Source.SMTP
+		}
+	}
+
 	acc := &Account{
 		Name:                 cfg.Name,
 		DeleteSource:         cfg.EffectiveDeleteSource,
@@ -137,6 +154,15 @@ func NewAccount(
 				Provider: cfg.Source.IMAP.Provider,
 				Mailbox:  cfg.Source.IMAP.Mailbox,
 			},
+		},
+		SMTP: SMTPConn{
+			Server:      smtpCfg.Server,
+			Username:    smtpCfg.Username,
+			Password:    smtpCfg.Password,
+			Provider:    smtpCfg.Provider,
+			From:        smtpCfg.From,
+			TLSMode:     smtpCfg.TLSMode,
+			RewriteFrom: smtpCfg.RewriteFrom,
 		},
 		Target: fetchTarget{
 			ServerConn: ServerConn{
@@ -154,11 +180,38 @@ func NewAccount(
 		notifier:     notifier,
 		mqttopts:     mqttopts,
 		mqttlock:     mqttlock,
+		tokenSources: make(map[string]oauth2.TokenSource),
 		dialFn:       defaultDialAndAuth,
+		smtpDialFn:   defaultDialAndAuthSMTP,
 	}
 	acc.Source.account = acc
+	acc.SMTP.account = acc
 	acc.Target.account = acc
 	return acc
+}
+
+func (a *Account) hasTargetIMAP() bool {
+	return strings.TrimSpace(a.Target.Server) != ""
+}
+
+func (a *Account) hasSourceSMTP() bool {
+	return strings.TrimSpace(a.SMTP.Server) != ""
+}
+
+func (a *Account) sharedTokenSource(ctx context.Context, username, provider string) oauth2.TokenSource {
+	a.tokenMu.Lock()
+	defer a.tokenMu.Unlock()
+	if a.tokenSources == nil {
+		a.tokenSources = make(map[string]oauth2.TokenSource)
+	}
+	key := provider + "\x00" + username
+	if ts, ok := a.tokenSources[key]; ok {
+		return ts
+	}
+	backend := hassmqtt.NewHassMqttAuthBackend(ctx, username, a.mqttopts, a.mqttlock)
+	ts := modernauth.NewDeviceAuthTokenSource(ctx, provider, backend)
+	a.tokenSources[key] = ts
+	return ts
 }
 
 // State returns the current lifecycle state atomically.
@@ -215,7 +268,14 @@ func (a *Account) addActionCount(action filter.Action, n uint64) {
 
 // LogSummary emits the startup mapping log entry for this account.
 func (a *Account) LogSummary() {
-	a.log().Infof("%s --> %s", a.Source.Server, a.Target.Server)
+	switch {
+	case a.hasTargetIMAP() && a.hasSourceSMTP():
+		a.log().Infof("%s --> %s (smtp via %s)", a.Source.Server, a.Target.Server, a.SMTP.Server)
+	case a.hasSourceSMTP():
+		a.log().Infof("%s --> smtp:%s", a.Source.Server, a.SMTP.Server)
+	default:
+		a.log().Infof("%s --> %s", a.Source.Server, a.Target.Server)
+	}
 }
 
 // Run executes the persistent connect, IDLE watch, and reconnect loop until ctx is canceled.
@@ -264,6 +324,7 @@ func (a *Account) Run() error {
 
 func (a *Account) init() error {
 	a.Source.account = a
+	a.SMTP.account = a
 	a.Target.account = a
 	a.SetState(ConnectingState)
 
@@ -273,11 +334,18 @@ func (a *Account) init() error {
 	if err := a.Source.closeIMAP(); err != nil {
 		return err
 	}
-	if err := a.Target.openIMAP(); err != nil {
-		return err
+	if a.hasTargetIMAP() {
+		if err := a.Target.openIMAP(); err != nil {
+			return err
+		}
+		if err := a.Target.closeIMAP(); err != nil {
+			return err
+		}
 	}
-	if err := a.Target.closeIMAP(); err != nil {
-		return err
+	if a.hasSourceSMTP() {
+		if err := a.SMTP.probe(); err != nil {
+			return err
+		}
 	}
 	if err := a.Source.openIDLE(); err != nil {
 		return err

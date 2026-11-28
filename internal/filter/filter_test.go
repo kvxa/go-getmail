@@ -196,14 +196,98 @@ func TestFilterEngineEvaluation(t *testing.T) {
 func TestFilterEngineRejectsInvalidConfig(t *testing.T) {
 	cases := []*FilterConfig{
 		{DefaultAction: "bogus"},
+		{DefaultSourceAction: "bogus"},
+		{DefaultForwardTo: []string{"not-an-email"}},
 		{Rules: []RuleConfig{{Name: "empty"}}},
 		{Rules: []RuleConfig{{Name: "bad-re", Match: MatchConfig{SubjectRegex: "("}}}},
 		{Rules: []RuleConfig{{Name: "bad-act", Match: MatchConfig{From: "a"}, Action: "explode"}}},
+		{Rules: []RuleConfig{{Name: "bad-rcpt", Match: MatchConfig{From: "a"}, Action: "forward", ForwardTo: []string{"bad-addr"}}}},
+		{Rules: []RuleConfig{{Name: "crlf-rcpt", Match: MatchConfig{From: "a"}, Action: "forward", ForwardTo: []string{"a@b.com\r\nBcc: c@d.com"}}}},
+		{Rules: []RuleConfig{{Name: "forwardto-on-skip", Match: MatchConfig{From: "a"}, Action: "skip", ForwardTo: []string{"a@b.com"}}}},
+		{Rules: []RuleConfig{{Name: "sourceaction-on-delete", Match: MatchConfig{From: "a"}, Action: "delete", SourceAction: "keep"}}},
+		{Rules: []RuleConfig{{Name: "bad-sourceaction", Match: MatchConfig{From: "a"}, Action: "forward", SourceAction: "vanish"}}},
 	}
 	for i, tc := range cases {
 		if _, err := NewEngine(tc); err == nil {
 			t.Fatalf("case %d expected compile error", i)
 		}
+	}
+}
+
+func TestFilterEngineSMTPForwardToAndSourceAction(t *testing.T) {
+	cfg := &FilterConfig{
+		DefaultAction:       "skip",
+		DefaultForwardTo:    []string{"Default Dest <default@example.com>", "DEFAULT@example.com"},
+		DefaultSourceAction: "keep",
+		Rules: []RuleConfig{
+			{
+				Name:         "custom-smtp",
+				Match:        MatchConfig{Subject: "Alert"},
+				Action:       "forward",
+				ForwardTo:    []string{"Oncall <oncall@example.com>", "backup@example.com", "ONCALL@example.com"},
+				SourceAction: "archive",
+			},
+			{
+				Name:   "inherit-default-smtp",
+				Match:  MatchConfig{Subject: "Code"},
+				Action: "forward",
+			},
+			{
+				Name:          "explicit-imap-only",
+				Match:         MatchConfig{Subject: "Invoice"},
+				Action:        "forward",
+				TargetMailbox: "Bills",
+				SourceAction:  "delete",
+			},
+		},
+	}
+
+	engine, err := NewEngine(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !engine.NeedsSMTP() {
+		t.Fatal("expected NeedsSMTP true")
+	}
+	if !engine.NeedsTargetIMAP() {
+		t.Fatal("expected NeedsTargetIMAP true due to explicit-imap-only rule")
+	}
+
+	decAlert := engine.Evaluate(ParseMessageMeta(1, 100, nil, []byte("Subject: Prod Alert\r\n\r\n")))
+	if !slices.Equal(decAlert.ForwardTo, []string{"oncall@example.com", "backup@example.com"}) {
+		t.Fatalf("ForwardTo=%v", decAlert.ForwardTo)
+	}
+	if decAlert.SourceAction != SourceActionArchive || decAlert.TargetMailbox != "" {
+		t.Fatalf("decAlert=%+v", decAlert)
+	}
+
+	decCode := engine.Evaluate(ParseMessageMeta(2, 100, nil, []byte("Subject: Login Code\r\n\r\n")))
+	if !slices.Equal(decCode.ForwardTo, []string{"default@example.com"}) || decCode.SourceAction != SourceActionKeep {
+		t.Fatalf("decCode=%+v", decCode)
+	}
+
+	decInvoice := engine.Evaluate(ParseMessageMeta(3, 100, nil, []byte("Subject: Invoice 99\r\n\r\n")))
+	if len(decInvoice.ForwardTo) != 0 || decInvoice.TargetMailbox != "Bills" || decInvoice.SourceAction != SourceActionDelete {
+		t.Fatalf("decInvoice=%+v", decInvoice)
+	}
+
+	// Pure SMTP engine does not require Target.IMAP
+	pureSMTP, err := NewEngine(&FilterConfig{
+		DefaultAction: "skip",
+		Rules: []RuleConfig{
+			{
+				Name:      "smtp-only",
+				Match:     MatchConfig{Subject: "OTP"},
+				Action:    "forward",
+				ForwardTo: []string{"dest@example.com"},
+			},
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !pureSMTP.NeedsSMTP() || pureSMTP.NeedsTargetIMAP() {
+		t.Fatalf("pureSMTP NeedsSMTP=%v NeedsTargetIMAP=%v", pureSMTP.NeedsSMTP(), pureSMTP.NeedsTargetIMAP())
 	}
 }
 

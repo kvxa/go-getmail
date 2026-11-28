@@ -1,6 +1,6 @@
 # go-getmail
 
-跨 IMAP 服务器实时监听、过滤与分拣转发邮件的 Go 守护进程。
+跨 IMAP 与 SMTP 服务器实时监听、过滤与分拣转发邮件的 Go 守护进程。
 
 [![CI](https://github.com/kvxa/go-getmail/actions/workflows/ci.yml/badge.svg)](https://github.com/kvxa/go-getmail/actions/workflows/ci.yml)
 [![Publish Docker image](https://github.com/kvxa/go-getmail/actions/workflows/docker.yml/badge.svg)](https://github.com/kvxa/go-getmail/actions/workflows/docker.yml)
@@ -12,16 +12,17 @@
 
 ---
 
-`go-getmail` 通过 IMAP `IDLE` 监听源邮箱，按两阶段规则筛选邮件并投递至目标 IMAP 邮箱。
+`go-getmail` 通过 IMAP `IDLE` 监听源邮箱，按两阶段规则筛选邮件，支持投递至目标 IMAP 文件夹或通过当前邮箱 SMTP 原样自动转发至目标收件地址。
 
 ## 功能概览
 
 - 实时监听与冷静期：使用 IMAP `IDLE` 接收源邮箱变动通知，等待 `HandleDelay` 秒后再执行同步，预留源端服务端规则执行时间。
-- 两阶段过滤与分拣：第一阶段通过源端 `IMAP SEARCH` 预筛候选 UID；第二阶段解析邮件头（支持 UTF-8、GBK、GB18030、Big5 等 RFC 2047 编码）并执行 YAML 规则链，支持转发至指定目标文件夹、原位跳过、源端归档或删除。
-- 原位跳过游标：`skip` 动作通过 `BODY.PEEK` 保留源邮件未读状态，并在当前 `UIDVALIDITY` 周期内记录 UID，后续变更不再重复扫描。
+- 两阶段过滤与分拣：第一阶段通过源端 `IMAP SEARCH` 预筛候选 UID；第二阶段解析邮件头（支持 UTF-8、GBK、GB18030、Big5 等 RFC 2047 编码）并执行 YAML 规则链，支持投递目标 IMAP 文件夹、SMTP 自动转发、原位跳过、源端归档或删除。
+- Gmail 风格原样 SMTP 转发：在保留原始邮件头、DKIM 签名与 MIME 正文附件字节不变的前提下前置写入 `Resent-*`、`X-Forwarded-To` 与 `X-Forwarded-For` 头，内置转发环路检测，并可选开启 `RewriteFrom` 适配强制校验 `From` 头的 SMTP 服务端。
+- 原位保留与跳过游标：`skip` 动作及转发规则 `SourceAction: keep` 均通过 `BODY.PEEK` 保留源邮件未读状态，并在当前 `UIDVALIDITY` 周期内记录 UID，后续变更不重复扫描。
 - 自动建夹与回退：目标分拣文件夹或源端归档文件夹不存在时自动创建；源服务器不支持 RFC 6851 `MOVE` 扩展时，自动回退为 `UID COPY + STORE \Deleted + EXPUNGE`。
 - 监控与告警：暴露 Prometheus `/metrics` 及 `/healthz`、`/readyz`、`/health` 探针，支持钉钉加签机器人与 Telegram Bot 故障告警、冷却抑制和恢复通知。
-- 认证协议：支持 IMAP TLS 密码登录，以及基于 `go-modernauth` 与 Home Assistant MQTT 的 XOAUTH2 认证。
+- 认证协议：支持 IMAP TLS、SMTP 隐式 TLS（`465`）与 `STARTTLS`（`587`）下的 `PLAIN`/`LOGIN` 密码登录，以及基于 `go-modernauth` 与 Home Assistant MQTT 的 XOAUTH2 认证。
 
 ## 项目结构
 
@@ -58,11 +59,12 @@
     │   ├── cursor.go              <- 绑定 UIDVALIDITY 的原位跳过 UID 集合
     │   └── filter_test.go         <- 搜索条件、编码解码、规则与游标单元测试
     │
-    ├── mail                       <- IMAP 会话、IDLE 循环与搬运流水线
+    ├── mail                       <- IMAP/SMTP 会话、IDLE 循环与搬运流水线
     │   ├── account.go             <- 账号原子状态机、防抖计时与重连循环
     │   ├── imap.go                <- TLS/XOAUTH2 连接、分拣投递与源端清理
+    │   ├── smtp.go                <- SMTP 会话、原样转发信头构造与环路防护
     │   ├── account_notify.go      <- 账号故障计数、冷却抑制与恢复通知
-    │   └── mail_test.go           <- 内存 IMAP 服务端端到端集成测试
+    │   └── mail_test.go           <- 内存 IMAP/SMTP 服务端端到端集成测试
     │
     ├── notify                     <- 告警通知通道
     │   ├── notify.go              <- 钉钉加签 Webhook 与 Telegram Bot 客户端
@@ -81,7 +83,7 @@
 1. 监听与防抖：收到邮箱更新后启动 `HandleDelay` 计时器，窗口期内的新更新会重置计时器；同步执行期间到达的更新标记为 `pending`，在当前轮次结束后立即补跑。
 2. 服务端预筛（`Search`）：在源邮箱执行 `UID SEARCH`（默认排除 `\Deleted`），并过滤当前 `UIDVALIDITY` 下已记录为 `skip` 的 UID。
 3. 规则求值（`Filter`）：配置了 `Filter` 时，先对候选 UID 拉取 `BODY.PEEK[HEADER]`、`FLAGS` 和 `RFC822.SIZE`，按顺序匹配 `Filter.Rules`，输出每封邮件的处置动作。
-4. 正文投递与源端清理：对命中 `forward` 的 UID 拉取 `BODY.PEEK[]` 并写入目标文件夹，投递成功后按 `DeleteSource` 删除或归档源邮件；其余邮件按规则执行原位跳过、源端归档或删除。
+4. 正文投递与源端清理：对命中 `forward` 的 UID 拉取 `BODY.PEEK[]`，按规则投递至目标 IMAP 文件夹、通过当前邮箱 SMTP 转发至 `ForwardTo` 收件人或同时投递两侧，完成后按规则 `SourceAction` 或账号 `DeleteSource` 保留、归档或删除源邮件；其余邮件按规则执行原位跳过、源端归档或删除。
 
 ## 安装与运行
 
@@ -148,11 +150,26 @@ docker run -d \
 | `Notify.Telegram.ChatId` | 空 | `TELEGRAM_CHAT_ID` | Telegram 目标会话或频道 ID |
 | `Notify.Telegram.ApiEndpoint` | `"https://api.telegram.org"` | `TELEGRAM_API_ENDPOINT` | Telegram Bot API 地址 |
 
+### SMTP 自动转发参数 (`Accounts[].Source.SMTP`)
+
+当账号下全部 `forward` 规则均通过 `ForwardTo` 走 SMTP 转发时，可省略 `Target` 配置块。
+
+| 参数 | 默认值 | 说明 |
+| :--- | :--- | :--- |
+| `Server` | 空 | 当前邮箱 SMTP 服务器地址（`host:port`），如 `smtp.example.com:465` 或 `:587` |
+| `Username` | 继承 `Source.IMAP.Username` | SMTP 登录用户名 |
+| `Password` | 继承 `Source.IMAP.Password` | SMTP 登录密码（未单独指定密码与 `Provider` 时继承） |
+| `Provider` | 继承 `Source.IMAP.Provider` | XOAUTH2 认证提供方名称 |
+| `From` | 继承 `Source.SMTP.Username` | SMTP 信封 `MAIL FROM` 与 `Resent-From` 发件地址（用户名非邮箱格式时必填） |
+| `TLSMode` | `"auto"` | 加密模式：`auto`（`465` 端口使用隐式 TLS，其余端口使用 `STARTTLS`）、`tls`、`starttls`、`none` |
+| `RewriteFrom` | `false` | 设为 `true` 时将邮件头 `From` 改写为当前邮箱地址，并将原发件人写入显示名、`X-Original-From` 与 `Reply-To` |
+
 ### 凭据环境变量占位符
 
 以下配置字段支持在 YAML 中使用 `${ENV_VAR}` 占位符从环境变量注入敏感信息，便于将配置文件纳入 Git 管理并在 Docker 或 Portainer 中单独维护凭据：
 
 - `Accounts[].Source.IMAP` 与 `Accounts[].Target.IMAP` 的 `Server`、`Username`、`Password`、`Mailbox`
+- `Accounts[].Source.SMTP` 的 `Server`、`Username`、`Password`、`From`
 - `Broker` 的 `URL`、`ClientID`、`Username`、`Password`
 - `Rollbar` 的 `AccessToken`、`Environment`
 - `Notify.DingTalk` 与 `Notify.Telegram` 的凭据与接口字段（未通过对应全局环境变量覆盖时）
@@ -178,8 +195,10 @@ Source:
 - 邮件头与文本：`From`、`To`、`Cc`、`Bcc`、`Subject`、`Header`（键值映射）、`Body`、`Text`
 - 体积与时间：`Larger`、`Smaller`（字节数），`SinceAge`（时长如 `"168h"`），`Since`、`Before`（`YYYY-MM-DD` 或 RFC3339）
 
-`Filter.Rules` 从上到下求值，执行首条命中规则的 `Action`；未命中任何规则时执行 `Filter.DefaultAction`（默认 `forward`）：
-- `forward`：投递至规则的 `TargetMailbox`（未指定时使用账号 `Target.IMAP.Mailbox`），投递后按 `DeleteSource` 清理源邮件。
+`Filter.Rules` 从上到下求值，执行首条命中规则的 `Action`；未命中任何规则时执行 `Filter.DefaultAction`（默认 `forward`），并可通过 `DefaultTargetMailbox`、`DefaultForwardTo`、`DefaultSourceAction`、`DefaultArchiveMailbox` 指定默认转发目标与源邮件处置方式：
+- `forward`：
+  - 设置 `ForwardTo` 时通过 `Source.SMTP` 原样转发至目标邮箱列表；设置 `TargetMailbox` 时投递至目标 IMAP 指定文件夹；两者同时设置时双路投递；两者均未设置时依次回退至 `Filter.DefaultForwardTo`、`Filter.DefaultTargetMailbox` 或账号 `Target.IMAP.Mailbox`。
+  - 支持通过规则级 `SourceAction`（`keep`、`archive`、`delete`）覆盖账号 `DeleteSource`：`keep` 在源邮箱原位保留未读邮件并记录 `UIDVALIDITY` 游标；`archive` 移入规则 `ArchiveMailbox`（未指定时使用账号 `ArchiveMailbox`）；`delete` 标记 `\Deleted` 并执行 `Expunge`。
 - `skip`（别名 `ignore`）：源邮件原位保留，记录 UID 至当前 `UIDVALIDITY` 游标集合。
 - `archive`（别名 `move`）：将源邮件移入规则 `ArchiveMailbox`（未指定时使用账号 `ArchiveMailbox`）。
 - `delete`（别名 `drop`、`discard`）：在源端标记 `\Deleted` 并执行 `Expunge`。
@@ -219,16 +238,21 @@ Accounts:
             SubjectRegex: "(?i)(invoice|账单|电子发票)"
           Action: forward
           TargetMailbox: Finance/Bills
-        - Name: forward-codes
+        - Name: smtp-forward-codes
           Match:
             SubjectRegex: "(验证码|verification code|动态口令)"
           Action: forward
+          ForwardTo:
+            - user@target.example.com
+          SourceAction: keep
     Source:
       IMAP:
         Server: imap.source.example.com:993
         Username: user@source.example.com
         Password: app-password
         Mailbox: INBOX
+      SMTP:
+        Server: smtp.source.example.com:465
     Target:
       IMAP:
         Server: imap.target.example.com:993

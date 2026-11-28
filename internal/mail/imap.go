@@ -1,7 +1,10 @@
 package mail
 
 import (
+	"bytes"
 	"context"
+	"errors"
+	"fmt"
 	"io"
 	"strings"
 	"time"
@@ -46,8 +49,12 @@ func defaultDialAndAuth(ctx context.Context, s *ServerConn) (*client.Client, err
 	password := s.Password
 	if s.Provider != "" {
 		if s.tokensrc == nil {
-			backend := hassmqtt.NewHassMqttAuthBackend(ctx, s.Username, s.account.mqttopts, s.account.mqttlock)
-			s.tokensrc = modernauth.NewDeviceAuthTokenSource(ctx, s.Provider, backend)
+			if s.account != nil {
+				s.tokensrc = s.account.sharedTokenSource(ctx, s.Username, s.Provider)
+			} else {
+				backend := hassmqtt.NewHassMqttAuthBackend(ctx, s.Username, nil, nil)
+				s.tokensrc = modernauth.NewDeviceAuthTokenSource(ctx, s.Provider, backend)
+			}
 		}
 		tok, err := s.tokensrc.Token()
 		if err != nil {
@@ -192,9 +199,30 @@ func (a *Account) handle() error {
 	}
 
 	if a.filterEngine == nil {
-		return a.forwardCandidateUIDs(candidates, nil)
+		plans := make([]forwardPlan, 0, len(candidates))
+		for _, uid := range candidates {
+			plans = append(plans, forwardPlan{
+				uid:          uid,
+				imapMailbox:  a.Target.Mailbox,
+				sourceAction: filter.SourceActionDefault,
+			})
+		}
+		return a.executeForwardPlans(plans)
 	}
 	return a.handleWithFilterRules(candidates)
+}
+
+type forwardPlan struct {
+	uid            uint32
+	imapMailbox    string
+	smtpRecipients []string
+	sourceAction   filter.SourceAction
+	archiveMailbox string
+}
+
+type forwardResult struct {
+	uid            uint32
+	loopSuppressed bool
 }
 
 func (a *Account) handleWithFilterRules(candidates []uint32) error {
@@ -216,8 +244,7 @@ func (a *Account) handleWithFilterRules(candidates []uint32) error {
 	}()
 
 	var (
-		forwardUIDs    []uint32
-		forwardTargets = make(map[uint32]string)
+		forwardPlans   []forwardPlan
 		skipUIDs       []uint32
 		archiveGroups  = make(map[string][]uint32)
 		ruleDeleteUIDs []uint32
@@ -238,12 +265,18 @@ func (a *Account) handleWithFilterRules(candidates []uint32) error {
 
 		switch decision.Action {
 		case filter.ActionForward:
-			targetBox := decision.TargetMailbox
-			if targetBox == "" {
-				targetBox = a.Target.Mailbox
+			imapBox := decision.TargetMailbox
+			smtpTo := decision.ForwardTo
+			if imapBox == "" && len(smtpTo) == 0 && a.hasTargetIMAP() {
+				imapBox = a.Target.Mailbox
 			}
-			forwardUIDs = append(forwardUIDs, msg.Uid)
-			forwardTargets[msg.Uid] = targetBox
+			forwardPlans = append(forwardPlans, forwardPlan{
+				uid:            msg.Uid,
+				imapMailbox:    imapBox,
+				smtpRecipients: smtpTo,
+				sourceAction:   decision.SourceAction,
+				archiveMailbox: decision.ArchiveMailbox,
+			})
 		case filter.ActionSkip:
 			skipUIDs = append(skipUIDs, msg.Uid)
 		case filter.ActionArchive:
@@ -281,8 +314,8 @@ func (a *Account) handleWithFilterRules(candidates []uint32) error {
 		a.addActionCount(filter.ActionDelete, uint64(len(ruleDeleteUIDs)))
 	}
 
-	if len(forwardUIDs) > 0 {
-		if err := a.forwardCandidateUIDs(forwardUIDs, forwardTargets); err != nil {
+	if len(forwardPlans) > 0 {
+		if err := a.executeForwardPlans(forwardPlans); err != nil {
 			return err
 		}
 	}
@@ -291,16 +324,52 @@ func (a *Account) handleWithFilterRules(candidates []uint32) error {
 	return nil
 }
 
-func (a *Account) forwardCandidateUIDs(uids []uint32, targetMailboxes map[uint32]string) error {
-	if len(uids) == 0 {
+func (a *Account) executeForwardPlans(plans []forwardPlan) error {
+	if len(plans) == 0 {
 		return nil
 	}
 
-	if err := a.Target.openIMAP(); err != nil {
-		a.log().Warnf("Target connection failed: %v", err)
-		return err
+	uids := make([]uint32, 0, len(plans))
+	planByUID := make(map[uint32]forwardPlan, len(plans))
+	var needsIMAP, needsSMTP bool
+	for _, p := range plans {
+		if p.imapMailbox == "" && len(p.smtpRecipients) == 0 {
+			return fmt.Errorf("forward plan for message %d has neither Target.IMAP mailbox nor ForwardTo recipients", p.uid)
+		}
+		if p.imapMailbox != "" {
+			needsIMAP = true
+		}
+		if len(p.smtpRecipients) > 0 {
+			needsSMTP = true
+		}
+		uids = append(uids, p.uid)
+		planByUID[p.uid] = p
 	}
-	defer func() { _ = a.Target.closeIMAP() }()
+
+	if needsIMAP {
+		if !a.hasTargetIMAP() {
+			return errors.New("Target.IMAP.Server is not configured")
+		}
+		if err := a.Target.openIMAP(); err != nil {
+			a.log().Warnf("Target connection failed: %v", err)
+			return err
+		}
+		defer func() { _ = a.Target.closeIMAP() }()
+	}
+
+	var smtpSess *smtpSession
+	if needsSMTP {
+		if !a.hasSourceSMTP() {
+			return errors.New("Source.SMTP.Server is not configured")
+		}
+		var err error
+		smtpSess, err = a.SMTP.openSession()
+		if err != nil {
+			a.log().Warnf("Source SMTP connection failed: %v", err)
+			return err
+		}
+		defer func() { _ = smtpSess.close() }()
+	}
 
 	bodySection, err := imap.ParseBodySectionName("BODY.PEEK[]")
 	if err != nil {
@@ -308,16 +377,21 @@ func (a *Account) forwardCandidateUIDs(uids []uint32, targetMailboxes map[uint32
 	}
 
 	messages := make(chan *imap.Message, 100)
-	processed := make(chan uint32, 100)
+	processed := make(chan forwardResult, 100)
 
 	var (
-		forwardedUIDs []uint32
-		collectDone   = make(chan struct{})
+		forwardedUIDs  []uint32
+		suppressedUIDs []uint32
+		collectDone    = make(chan struct{})
 	)
 	go func() {
 		defer close(collectDone)
-		for uid := range processed {
-			forwardedUIDs = append(forwardedUIDs, uid)
+		for res := range processed {
+			if res.loopSuppressed {
+				suppressedUIDs = append(suppressedUIDs, res.uid)
+			} else {
+				forwardedUIDs = append(forwardedUIDs, res.uid)
+			}
 		}
 	}()
 
@@ -332,14 +406,18 @@ func (a *Account) forwardCandidateUIDs(uids []uint32, targetMailboxes map[uint32
 		}, messages)
 	})
 	g.Go(func() error {
-		return a.Target.storeMessages(messages, bodySection, targetMailboxes, processed)
+		return a.deliverMessages(messages, bodySection, planByUID, needsIMAP, smtpSess, processed)
 	})
 
 	transferErr := g.Wait()
 	<-collectDone
 
+	if len(suppressedUIDs) > 0 {
+		a.skipped.MarkSkipped(suppressedUIDs...)
+	}
+
 	if len(forwardedUIDs) > 0 {
-		cleanErr := a.Source.cleanForwardedUIDs(forwardedUIDs)
+		cleanErr := a.applyPostForwardSourceActions(forwardedUIDs, planByUID)
 		if cleanErr != nil && transferErr == nil {
 			transferErr = cleanErr
 		}
@@ -354,50 +432,39 @@ func (a *Account) forwardCandidateUIDs(uids []uint32, targetMailboxes map[uint32
 	return nil
 }
 
-func (t *fetchTarget) storeMessages(
+func (a *Account) deliverMessages(
 	messages <-chan *imap.Message,
 	section *imap.BodySectionName,
-	targetMailboxes map[uint32]string,
-	processed chan<- uint32,
+	planByUID map[uint32]forwardPlan,
+	needsIMAP bool,
+	smtpSess *smtpSession,
+	processed chan<- forwardResult,
 ) error {
 	defer close(processed)
 
-	defaultStatus, err := t.selectIMAP()
-	if err != nil {
-		return err
-	}
-
-	ensuredMailboxes := map[string]bool{
-		defaultStatus.Name: true,
-		t.Mailbox:          true,
+	var defaultIMAPMailbox string
+	ensuredMailboxes := make(map[string]bool)
+	if needsIMAP {
+		defaultStatus, err := a.Target.selectIMAP()
+		if err != nil {
+			return err
+		}
+		defaultIMAPMailbox = defaultStatus.Name
+		ensuredMailboxes[defaultStatus.Name] = true
+		ensuredMailboxes[a.Target.Mailbox] = true
 	}
 
 	for msg := range messages {
-		t.account.log().Infof("Handling message: %d", msg.Uid)
+		a.log().Infof("Handling message: %d", msg.Uid)
 
 		if hasDeletedFlag(msg.Flags) {
-			t.account.log().Infof("Ignoring deleted message: %d", msg.Uid)
+			a.log().Infof("Ignoring deleted message: %d", msg.Uid)
 			continue
 		}
 
-		flags := sanitizeForwardFlags(msg.Flags)
-		destMailbox := defaultStatus.Name
-		if targetMailboxes != nil {
-			if custom := targetMailboxes[msg.Uid]; custom != "" {
-				destMailbox = custom
-			}
-		}
-
-		if !ensuredMailboxes[destMailbox] {
-			if err := t.ensureMailboxExists(destMailbox); err != nil {
-				return err
-			}
-			ensuredMailboxes[destMailbox] = true
-		}
-
-		deliveryDate := time.Now()
-		if t.account.PreserveInternalDate && !msg.InternalDate.IsZero() {
-			deliveryDate = msg.InternalDate
+		plan, ok := planByUID[msg.Uid]
+		if !ok {
+			continue
 		}
 
 		body := msg.GetBody(section)
@@ -405,16 +472,112 @@ func (t *fetchTarget) storeMessages(
 			continue
 		}
 
-		t.account.log().Infof("Storing message %d into %s", msg.Uid, destMailbox)
-		if err := t.imapconn.Append(destMailbox, flags, deliveryDate, body); err != nil {
-			return err
+		var rawBytes []byte
+		if len(plan.smtpRecipients) > 0 {
+			var err error
+			rawBytes, err = io.ReadAll(body)
+			if err != nil {
+				return err
+			}
 		}
 
-		t.account.AddMessagesTotal(1)
-		t.account.addActionCount(filter.ActionForward, 1)
-		processed <- msg.Uid
+		if plan.imapMailbox != "" {
+			flags := sanitizeForwardFlags(msg.Flags)
+			destMailbox := plan.imapMailbox
+			if destMailbox == a.Target.Mailbox && defaultIMAPMailbox != "" {
+				destMailbox = defaultIMAPMailbox
+			}
+			if !ensuredMailboxes[destMailbox] {
+				if err := a.Target.ensureMailboxExists(destMailbox); err != nil {
+					return err
+				}
+				ensuredMailboxes[destMailbox] = true
+			}
+
+			deliveryDate := time.Now()
+			if a.PreserveInternalDate && !msg.InternalDate.IsZero() {
+				deliveryDate = msg.InternalDate
+			}
+
+			appendLiteral := body
+			if rawBytes != nil {
+				appendLiteral = bytes.NewReader(rawBytes)
+			}
+
+			a.log().Infof("Storing message %d into %s", msg.Uid, destMailbox)
+			if err := a.Target.imapconn.Append(destMailbox, flags, deliveryDate, appendLiteral); err != nil {
+				return err
+			}
+		}
+
+		var loopSuppressed bool
+		if len(plan.smtpRecipients) > 0 {
+			var err error
+			loopSuppressed, err = smtpSess.forwardMessage(msg.Uid, rawBytes, plan.smtpRecipients, time.Now())
+			if err != nil {
+				return err
+			}
+		}
+
+		if loopSuppressed && plan.imapMailbox == "" {
+			processed <- forwardResult{uid: msg.Uid, loopSuppressed: true}
+			continue
+		}
+
+		a.AddMessagesTotal(1)
+		a.addActionCount(filter.ActionForward, 1)
+		processed <- forwardResult{uid: msg.Uid}
 	}
 
+	return nil
+}
+
+func (a *Account) applyPostForwardSourceActions(uids []uint32, planByUID map[uint32]forwardPlan) error {
+	var (
+		keepUIDs     []uint32
+		deleteUIDs   []uint32
+		archiveByBox = make(map[string][]uint32)
+	)
+
+	for _, uid := range uids {
+		plan := planByUID[uid]
+		action := plan.sourceAction
+		if action == filter.SourceActionDefault {
+			if a.DeleteSource {
+				action = filter.SourceActionDelete
+			} else {
+				action = filter.SourceActionArchive
+			}
+		}
+
+		switch action {
+		case filter.SourceActionKeep:
+			keepUIDs = append(keepUIDs, uid)
+		case filter.SourceActionDelete:
+			deleteUIDs = append(deleteUIDs, uid)
+		case filter.SourceActionArchive:
+			archBox := plan.archiveMailbox
+			if archBox == "" {
+				archBox = a.ArchiveMailbox
+			}
+			archiveByBox[archBox] = append(archiveByBox[archBox], uid)
+		}
+	}
+
+	if len(keepUIDs) > 0 {
+		a.skipped.MarkSkipped(keepUIDs...)
+		a.log().Infof("Kept %d forwarded messages in source mailbox", len(keepUIDs))
+	}
+	for archBox, group := range archiveByBox {
+		if err := a.Source.moveUIDsWithAutoCreate(group, archBox); err != nil {
+			return err
+		}
+	}
+	if len(deleteUIDs) > 0 {
+		if err := a.Source.deleteAndExpungeUIDs(deleteUIDs); err != nil {
+			return err
+		}
+	}
 	return nil
 }
 
@@ -431,16 +594,6 @@ func (t *fetchTarget) ensureMailboxExists(mailbox string) error {
 		return createErr
 	}
 	return nil
-}
-
-func (s *fetchSource) cleanForwardedUIDs(uids []uint32) error {
-	if len(uids) == 0 {
-		return nil
-	}
-	if !s.account.DeleteSource {
-		return s.moveUIDsWithAutoCreate(uids, s.account.ArchiveMailbox)
-	}
-	return s.deleteAndExpungeUIDs(uids)
 }
 
 func (s *fetchSource) moveUIDsWithAutoCreate(uids []uint32, destMailbox string) error {

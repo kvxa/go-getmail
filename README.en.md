@@ -1,6 +1,6 @@
 # go-getmail
 
-A Go daemon that watches, filters, and forwards email between IMAP servers.
+A Go daemon that watches, filters, and forwards email across IMAP and SMTP servers.
 
 [![CI](https://github.com/kvxa/go-getmail/actions/workflows/ci.yml/badge.svg)](https://github.com/kvxa/go-getmail/actions/workflows/ci.yml)
 [![Publish Docker image](https://github.com/kvxa/go-getmail/actions/workflows/docker.yml/badge.svg)](https://github.com/kvxa/go-getmail/actions/workflows/docker.yml)
@@ -12,7 +12,7 @@ A Go daemon that watches, filters, and forwards email between IMAP servers.
 
 ---
 
-`go-getmail` watches source IMAP mailboxes with IMAP `IDLE`, filters messages in two stages, and delivers matching mail to target IMAP servers. Each mail account runs an isolated worker that moves messages through a four-step pipeline.
+`go-getmail` watches source IMAP mailboxes with IMAP `IDLE` and filters messages in two stages. It delivers matching mail to target IMAP folders or forwards mail through the source SMTP server. Each mail account runs an isolated worker that moves messages through a four-step pipeline.
 
 ## Features
 
@@ -20,10 +20,11 @@ A Go daemon that watches, filters, and forwards email between IMAP servers.
 
 - Watches source mailboxes with IMAP `IDLE` and waits `HandleDelay` seconds so source server rules finish first.
 - Runs server-side `IMAP SEARCH` criteria first, then evaluates YAML rules on decoded RFC 2047 headers (`UTF-8`, `GBK`, `GB18030`, `Big5`).
-- Routes forwarded mail to target folders, archives or deletes source mail, or leaves skipped mail unread in place.
+- Routes forwarded mail to target IMAP folders, redirects mail over SMTP, or keeps, archives, or deletes source mail.
+- Preserves raw headers, DKIM signatures, and MIME bodies on SMTP redirects with `Resent-*`, `X-Forwarded-*`, and loop protection.
 - Creates missing folders automatically, and falls back to `UID COPY`, `STORE \Deleted`, and `EXPUNGE` when `MOVE` is absent.
 - Exposes Prometheus `/metrics` plus HTTP health probes, and sends alerts through DingTalk and Telegram bots.
-- Authenticates over TLS with a username and password, or uses XOAUTH2 through `go-modernauth` and Home Assistant MQTT.
+- Authenticates over TLS or `STARTTLS` with `PLAIN`, `LOGIN`, or XOAUTH2 through `go-modernauth` and Home Assistant MQTT.
 
 ## Project Organization
 
@@ -62,11 +63,12 @@ The repository separates the command entrypoint, internal packages, example conf
     │   ├── cursor.go              <- UIDVALIDITY tracker for skipped source UIDs
     │   └── filter_test.go         <- Unit tests for search, encodings, rules, cursor
     │
-    ├── mail                       <- IMAP client sessions, IDLE loop, transfer pipeline
+    ├── mail                       <- IMAP and SMTP sessions, IDLE loop, pipeline
     │   ├── account.go             <- Atomic state machine, wait timer, reconnect loop
     │   ├── imap.go                <- TLS and XOAUTH2 dialer, routing, source cleanup
+    │   ├── smtp.go                <- SMTP client, raw redirect builder, loop guard
     │   ├── account_notify.go      <- Failure counters, alert cooldowns, recovery alerts
-    │   └── mail_test.go           <- End-to-end tests on an in-memory IMAP server
+    │   └── mail_test.go           <- End-to-end tests on in-memory IMAP and SMTP servers
     │
     ├── notify                     <- External alert channels
     │   ├── notify.go              <- DingTalk signed webhook and Telegram Bot client
@@ -85,7 +87,7 @@ Each account runs in its own goroutine and processes updates in four ordered ste
 1. The worker watches the source mailbox with IMAP `IDLE` and waits `HandleDelay` seconds after the last update.
 2. The worker runs `UID SEARCH` on the source server and removes UIDs already skipped under the active `UIDVALIDITY`.
 3. When `Filter` is present, the worker reads `BODY.PEEK[HEADER]`, `FLAGS`, and `RFC822.SIZE` without marking mail read.
-4. The worker streams `BODY.PEEK[]` for `forward` UIDs to the target folder, then cleans up source messages.
+4. The worker delivers `BODY.PEEK[]` for `forward` UIDs to target IMAP folders or SMTP recipients, then cleans up source messages.
 
 ## Getting Started
 
@@ -145,6 +147,20 @@ Read [go-getmail.example.yaml](configs/go-getmail.example.yaml) for a full templ
 | `Notify.Telegram.ChatId` | Empty | No | `TELEGRAM_CHAT_ID` | Destination Telegram chat or channel ID |
 | `Notify.Telegram.ApiEndpoint` | `"https://api.telegram.org"` | No | `TELEGRAM_API_ENDPOINT` | Base URL for the Telegram Bot API |
 
+### SMTP Auto-Forwarding (`Accounts[].Source.SMTP`)
+
+If you want to forward matching mail over SMTP, configure `Accounts[].Source.SMTP` for the source mailbox. If every `forward` rule in an account uses `ForwardTo`, you can omit the `Target` block. When you omit SMTP credentials, `go-getmail` reuses the credentials from `Source.IMAP`.
+
+| Key | Default | Description |
+| :--- | :--- | :--- |
+| `Server` | Empty | Source SMTP server address (`host:port`), such as `smtp.example.com:465` or `smtp.example.com:587` |
+| `Username` | `Source.IMAP.Username` | Username for SMTP authentication |
+| `Password` | `Source.IMAP.Password` | Password for SMTP authentication when both `Password` and `Provider` are empty |
+| `Provider` | `Source.IMAP.Provider` | Provider name for XOAUTH2 authentication |
+| `From` | `Source.SMTP.Username` | Sender email address for `MAIL FROM` and `Resent-From` (required if `Username` is not an email address) |
+| `TLSMode` | `"auto"` | Encryption mode (`auto` uses implicit TLS on port `465` and `STARTTLS` on other ports, `tls`, `starttls`, `none`) |
+| `RewriteFrom` | `false` | Rewrite header `From` to `Source.SMTP.From` and store the original sender in `Reply-To` and `X-Original-From` |
+
 ### Credential Placeholders
 
 You can put `${ENV_VAR}` placeholders in YAML to load secrets from environment variables. This lets you keep `go-getmail.yaml` in Git and store passwords in Docker or Portainer environment variables.
@@ -152,6 +168,7 @@ You can put `${ENV_VAR}` placeholders in YAML to load secrets from environment v
 Placeholder expansion applies to these fields:
 
 - `Server`, `Username`, `Password`, and `Mailbox` under `Accounts[].Source.IMAP` and `Accounts[].Target.IMAP`
+- `Server`, `Username`, `Password`, and `From` under `Accounts[].Source.SMTP`
 - `URL`, `ClientID`, `Username`, and `Password` under `Broker`
 - `AccessToken` and `Environment` under `Rollbar`
 - `Notify.DingTalk` and `Notify.Telegram` fields when the matching direct environment variable is not set
@@ -179,9 +196,9 @@ Stage 1 (`Search`) filters messages on the source IMAP server before `go-getmail
 - Header and content keys: `From`, `To`, `Cc`, `Bcc`, `Subject`, `Header` (key-value map), `Body` (list), `Text` (list).
 - Size and time keys: `Larger`, `Smaller`, `SinceAge` (such as `"168h"`), `Since`, and `Before` (`YYYY-MM-DD` or RFC3339).
 
-Stage 2 (`Filter`) evaluates `Filter.Rules` from top to bottom on decoded message headers. If no rule matches, `go-getmail` applies `Filter.DefaultAction` (`forward` by default). The first matching rule sets one of four actions:
+Stage 2 (`Filter`) evaluates `Filter.Rules` from top to bottom on decoded message headers. If no rule matches, `go-getmail` applies `Filter.DefaultAction` (`forward` by default). You can also set `DefaultTargetMailbox`, `DefaultForwardTo`, `DefaultSourceAction`, and `DefaultArchiveMailbox` under `Filter`. The first matching rule sets one of four actions:
 
-- `forward`: Deliver the message to `TargetMailbox` (or `Target.IMAP.Mailbox` when empty), then clean up the source message.
+- `forward`: Deliver to `ForwardTo` over `Source.SMTP`, to `TargetMailbox` on `Target.IMAP`, or to both when both keys are set. Set `SourceAction` (`keep`, `archive`, or `delete`) on the rule to override `DeleteSource` after delivery.
 - `skip` (or `ignore`): Keep the source message unread in place and record its UID for the current `UIDVALIDITY`.
 - `archive` (or `move`): Move the source message to `ArchiveMailbox` without forwarding it.
 - `delete` (or `drop`, `discard`): Mark the source message `\Deleted` and expunge it without forwarding it.
@@ -222,16 +239,21 @@ Accounts:
             SubjectRegex: "(?i)(invoice|receipt|statement)"
           Action: forward
           TargetMailbox: Finance/Bills
-        - Name: forward-codes
+        - Name: smtp-forward-codes
           Match:
             SubjectRegex: "(?i)(verification code|security alert|one-time)"
           Action: forward
+          ForwardTo:
+            - user@target.example.com
+          SourceAction: keep
     Source:
       IMAP:
         Server: imap.source.example.com:993
         Username: user@source.example.com
         Password: app-password
         Mailbox: INBOX
+      SMTP:
+        Server: smtp.source.example.com:465
     Target:
       IMAP:
         Server: imap.target.example.com:993
