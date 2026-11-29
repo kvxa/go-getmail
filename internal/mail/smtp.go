@@ -16,6 +16,10 @@ import (
 	"net/textproto"
 	"strings"
 	"time"
+
+	"golang.org/x/oauth2"
+
+	"github.com/kvxa/go-getmail/internal/oauth"
 )
 
 const (
@@ -32,11 +36,45 @@ type SMTPConn struct {
 	Username    string
 	Password    string
 	Provider    string
+	OAuth       oauth.Params
 	From        string
 	TLSMode     string
 	RewriteFrom bool
 
-	account *Account
+	account  *Account
+	tokensrc oauth2.TokenSource
+}
+
+func (s *SMTPConn) effectiveOAuthParams() oauth.Params {
+	p := s.OAuth
+	if p.Provider == "" {
+		p.Provider = s.Provider
+	}
+	if p.Username == "" {
+		p.Username = s.Username
+	}
+	return p
+}
+
+func (s *SMTPConn) resolveTokenSource(ctx context.Context) (oauth2.TokenSource, error) {
+	if s.tokensrc != nil {
+		return s.tokensrc, nil
+	}
+	params := s.effectiveOAuthParams()
+	if s.account != nil {
+		ts, err := s.account.sharedTokenSource(ctx, params)
+		if err != nil {
+			return nil, err
+		}
+		s.tokensrc = ts
+		return ts, nil
+	}
+	ts, err := oauth.NewManagedTokenSource(ctx, params)
+	if err != nil {
+		return nil, err
+	}
+	s.tokensrc = ts
+	return ts, nil
 }
 
 type smtpSession struct {
@@ -116,19 +154,26 @@ func defaultDialAndAuthSMTP(ctx context.Context, s *SMTPConn) (*smtp.Client, net
 }
 
 func authenticateSMTP(ctx context.Context, c *smtp.Client, host, mode string, s *SMTPConn) error {
-	if s.Provider != "" {
-		if s.account == nil {
-			return errors.New("SMTP XOAUTH2 requires an associated Account")
+	params := s.effectiveOAuthParams()
+	if strings.TrimSpace(params.Provider) != "" {
+		ts, err := s.resolveTokenSource(ctx)
+		if err != nil {
+			return err
 		}
-		ts := s.account.sharedTokenSource(ctx, s.Username, s.Provider)
 		tok, err := ts.Token()
 		if err != nil {
 			return err
 		}
-		return c.Auth(&smtpXOAuth2Auth{
+		if err := c.Auth(&smtpXOAuth2Auth{
 			username:    s.Username,
 			accessToken: tok.AccessToken,
-		})
+		}); err != nil {
+			if managed, ok := ts.(*oauth.ManagedTokenSource); ok {
+				managed.InvalidateAccessToken(tok.AccessToken)
+			}
+			return err
+		}
+		return nil
 	}
 
 	if s.Username == "" || s.Password == "" {
@@ -225,14 +270,35 @@ func (s *SMTPConn) openClient() (*smtp.Client, net.Conn, error) {
 	return dial(ctx, s)
 }
 
-func (s *SMTPConn) probe() error {
-	c, conn, err := s.openClient()
+// SetTokenSource overrides the OAuth2 TokenSource used by s.
+func (s *SMTPConn) SetTokenSource(ts oauth2.TokenSource) {
+	s.tokensrc = ts
+}
+
+// Probe dials, authenticates, and quits an SMTP session using ctx.
+func (s *SMTPConn) Probe(ctx context.Context) error {
+	dial := defaultDialAndAuthSMTP
+	if s.account != nil && s.account.smtpDialFn != nil {
+		dial = s.account.smtpDialFn
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	c, conn, err := dial(ctx, s)
 	if err != nil {
 		return err
 	}
 	quitErr := c.Quit()
 	_ = conn.Close()
 	return quitErr
+}
+
+func (s *SMTPConn) probe() error {
+	ctx := context.Background()
+	if s.account != nil && s.account.ctx != nil {
+		ctx = s.account.ctx
+	}
+	return s.Probe(ctx)
 }
 
 func (s *SMTPConn) openSession() (*smtpSession, error) {

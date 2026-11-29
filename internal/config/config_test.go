@@ -270,11 +270,6 @@ func TestLoadFromEnvPlaceholders(t *testing.T) {
 Rollbar:
   AccessToken: ${ROLLBAR_TOKEN}
   Environment: ${ROLLBAR_ENV}
-Broker:
-  URL: tcp://${BROKER_HOST}:1883
-  ClientID: ${BROKER_CLIENT}
-  Username: ${BROKER_USER}
-  Password: ${BROKER_PASS}
 Notify:
   DingTalk:
     WebhookUrl: https://oapi.dingtalk.com/robot/send?access_token=${DT_TOKEN}
@@ -316,10 +311,6 @@ Accounts:
 
 	t.Setenv("ROLLBAR_TOKEN", "rb-tok")
 	t.Setenv("ROLLBAR_ENV", "prod")
-	t.Setenv("BROKER_HOST", "mqtt.example.com")
-	t.Setenv("BROKER_CLIENT", "client-1")
-	t.Setenv("BROKER_USER", "mqtt-u")
-	t.Setenv("BROKER_PASS", "mqtt-p")
 	t.Setenv("DT_TOKEN", "dt-tok")
 	t.Setenv("DT_SECRET", "dt-sec")
 	t.Setenv("TG_TOKEN", "tg-tok")
@@ -352,10 +343,6 @@ Accounts:
 	}
 	if acc.Target.IMAP.Password != "p$ss-${NOT_EXPANDED}-${123}-end-secret" {
 		t.Fatalf("unexpected Target.IMAP.Password: %q", acc.Target.IMAP.Password)
-	}
-	if cfg.Broker == nil || cfg.Broker.URL != "tcp://mqtt.example.com:1883" ||
-		cfg.Broker.ClientID != "client-1" || cfg.Broker.Username != "mqtt-u" || cfg.Broker.Password != "mqtt-p" {
-		t.Fatalf("unexpected Broker: %+v", cfg.Broker)
 	}
 	if cfg.Rollbar == nil || cfg.Rollbar.AccessToken != "rb-tok" || cfg.Rollbar.Environment != "prod" {
 		t.Fatalf("unexpected Rollbar: %+v", cfg.Rollbar)
@@ -554,5 +541,94 @@ Accounts:
 
 	if _, err := LoadFrom(filepath.Join("..", "..", "configs", "go-getmail.example.yaml")); err != nil {
 		t.Fatalf("configs/go-getmail.example.yaml failed validation: %v", err)
+	}
+}
+
+func TestLoadFromOAuth2InheritanceAndValidation(t *testing.T) {
+	t.Setenv("OUTLOOK_USER", "alice@outlook.com")
+	t.Setenv("OUTLOOK_REFRESH_TOKEN", "rt-env-secret")
+	t.Setenv("CORP_TENANT", "contoso.onmicrosoft.com")
+
+	oauthPath := writeTempConfig(t, `
+Accounts:
+- Name: outlook-router
+  Filter:
+    DefaultAction: skip
+    Rules:
+      - Name: fwd-otp
+        Match:
+          Subject: "Code"
+        Action: forward
+        ForwardTo:
+          - dest@example.com
+  Source:
+    IMAP:
+      Server: outlook.office365.com:993
+      Username: ${OUTLOOK_USER}
+      Provider: Outlook
+      Tenant: ${CORP_TENANT}
+      RefreshToken: ${OUTLOOK_REFRESH_TOKEN}
+      Mailbox: INBOX
+    SMTP:
+      Server: smtp.office365.com:587
+`)
+	cfg, err := LoadFrom(oauthPath)
+	if err != nil {
+		t.Fatalf("LoadFrom OAuth2 config failed: %v", err)
+	}
+	acc := cfg.Accounts[0]
+	if acc.Source.IMAP.Provider != "microsoft" {
+		t.Fatalf("Provider=%q want microsoft", acc.Source.IMAP.Provider)
+	}
+	if acc.EffectiveSMTP.Provider != "microsoft" ||
+		acc.EffectiveSMTP.Username != "alice@outlook.com" ||
+		acc.EffectiveSMTP.Tenant != "contoso.onmicrosoft.com" ||
+		acc.EffectiveSMTP.RefreshToken != "rt-env-secret" {
+		t.Fatalf("EffectiveSMTP did not inherit OAuth2 fields: %+v", acc.EffectiveSMTP)
+	}
+
+	// Missing TokenFile and RefreshToken fails LoadFrom (daemon mode), but succeeds in LoadForAuth (CLI auth mode).
+	preAuthPath := writeTempConfig(t, `
+Accounts:
+- Name: pre-auth
+  Source:
+    IMAP:
+      Server: outlook.office365.com:993
+      Username: user@outlook.com
+      Provider: microsoft
+      Mailbox: INBOX
+  Target:
+    IMAP:
+      Server: imap.target.example.com:993
+      Username: u
+      Password: p
+      Mailbox: INBOX
+`)
+	if _, err := LoadFrom(preAuthPath); err == nil || !strings.Contains(err.Error(), "requires TokenFile or RefreshToken") {
+		t.Fatalf("expected missing TokenFile/RefreshToken error in LoadFrom, got: %v", err)
+	}
+	if _, err := LoadForAuth(preAuthPath); err != nil {
+		t.Fatalf("LoadForAuth should allow unpopulated OAuth2 token before initial auth: %v", err)
+	}
+
+	badProvider := writeTempConfig(t, `
+Accounts:
+- Name: bad-provider
+  Source:
+    IMAP:
+      Server: outlook.office365.com:993
+      Username: user@outlook.com
+      Provider: yahoo
+      RefreshToken: rt
+      Mailbox: INBOX
+  Target:
+    IMAP:
+      Server: imap.target.example.com:993
+      Username: u
+      Password: p
+      Mailbox: INBOX
+`)
+	if _, err := LoadFrom(badProvider); err == nil || !strings.Contains(err.Error(), "unsupported OAuth2 Provider") {
+		t.Fatalf("expected unsupported provider error, got: %v", err)
 	}
 }

@@ -17,7 +17,7 @@ import (
 )
 
 func newTestAccount(name string, state mail.State, total uint64) *mail.Account {
-	acc := mail.NewAccount(context.Background(), &config.AccountConfig{Name: name}, nil, nil, nil)
+	acc := mail.NewAccount(context.Background(), &config.AccountConfig{Name: name}, nil)
 	acc.SetState(state)
 	acc.AddMessagesTotal(total)
 	return acc

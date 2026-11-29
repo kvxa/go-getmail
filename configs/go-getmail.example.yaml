@@ -97,7 +97,7 @@ Accounts:
       # 可选：配置当前邮箱 SMTP 后，规则可通过 ForwardTo 原样自动转发邮件（若仅用 SMTP 转发可省略下方 Target 块）
       SMTP:
         Server: smtp-source.example.com:465 # 端口 465 默认隐式 TLS，587 等端口默认 STARTTLS
-        # Username / Password / Provider / From 省略时自动复用 Source.IMAP 凭据与邮箱地址
+        # Username / Password / Provider / RefreshToken / TokenFile / From 省略时自动复用 Source.IMAP 凭据
         # TLSMode: auto                     # auto | tls | starttls | none
         # RewriteFrom: false                # 设为 true 时改写 From 为当前邮箱并写入 Reply-To
     Target:
@@ -106,3 +106,32 @@ Accounts:
         Username: target-user@example.com
         Password: your-target-password    # 例如 ${TARGET_IMAP_PASSWORD}
         Mailbox: INBOX
+
+  # 示例：Outlook 个人邮箱（outlook.com / hotmail.com）与企业邮箱（Microsoft 365）原生 OAuth2 接入
+  # 默认内置 Thunderbird 公共 ClientID（9e5f94bc-e8a4-4e73-b8be-63364c29d753）与 common 租户。
+  # 首次运行前执行：
+  #   go-getmail auth ./go-getmail.yaml                  # 本地浏览器 PKCE 回调（或粘贴回调 URL）写入 TokenFile
+  #   go-getmail auth -flow device ./go-getmail.yaml     # 无桌面服务器设备码授权
+  #   go-getmail auth -email user@outlook.com            # 独立获取 RefreshToken 用于环境变量注入
+  # - Name: Outlook Router
+  #   Filter:
+  #     DefaultAction: skip
+  #     Rules:
+  #       - Name: smtp-forward-codes
+  #         Match:
+  #           SubjectRegex: "(验证码|verification code|security code)"
+  #         Action: forward
+  #         ForwardTo:
+  #           - notify-target@example.com
+  #         SourceAction: keep
+  #   Source:
+  #     IMAP:
+  #       Server: outlook.office365.com:993
+  #       Username: ${OUTLOOK_USERNAME}
+  #       Provider: microsoft
+  #       TokenFile: /data/tokens/outlook.json        # 或改用 RefreshToken: ${OUTLOOK_REFRESH_TOKEN}
+  #       # ClientID: 9e5f94bc-e8a4-4e73-b8be-63364c29d753 # 可选：企业自建 Entra 应用可覆盖
+  #       # Tenant: common                                 # 可选：企业租户 ID 或域名
+  #       Mailbox: INBOX
+  #     SMTP:
+  #       Server: smtp.office365.com:587

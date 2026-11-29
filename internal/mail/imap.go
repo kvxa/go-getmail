@@ -12,12 +12,11 @@ import (
 	imap "github.com/emersion/go-imap"
 	idle "github.com/emersion/go-imap-idle"
 	client "github.com/emersion/go-imap/client"
-	"github.com/mback2k/go-modernauth"
-	"github.com/mback2k/go-modernauth/hassmqtt"
 	"golang.org/x/oauth2"
 	"golang.org/x/sync/errgroup"
 
 	"github.com/kvxa/go-getmail/internal/filter"
+	"github.com/kvxa/go-getmail/internal/oauth"
 )
 
 // ServerConn manages an IMAP endpoint's credentials and active session.
@@ -26,11 +25,93 @@ type ServerConn struct {
 	Username string
 	Password string
 	Provider string
+	OAuth    oauth.Params
 	Mailbox  string
 
 	account  *Account
 	imapconn *client.Client
 	tokensrc oauth2.TokenSource
+}
+
+func (s *ServerConn) effectiveOAuthParams() oauth.Params {
+	p := s.OAuth
+	if p.Provider == "" {
+		p.Provider = s.Provider
+	}
+	if p.Username == "" {
+		p.Username = s.Username
+	}
+	return p
+}
+
+func (s *ServerConn) resolveTokenSource(ctx context.Context) (oauth2.TokenSource, error) {
+	if s.tokensrc != nil {
+		return s.tokensrc, nil
+	}
+	params := s.effectiveOAuthParams()
+	if s.account != nil {
+		ts, err := s.account.sharedTokenSource(ctx, params)
+		if err != nil {
+			return nil, err
+		}
+		s.tokensrc = ts
+		return ts, nil
+	}
+	ts, err := oauth.NewManagedTokenSource(ctx, params)
+	if err != nil {
+		return nil, err
+	}
+	s.tokensrc = ts
+	return ts, nil
+}
+
+// AuthenticateClient authenticates an already-connected IMAP client using XOAUTH2 or LOGIN.
+func (s *ServerConn) AuthenticateClient(ctx context.Context, con *client.Client) error {
+	params := s.effectiveOAuthParams()
+	if strings.TrimSpace(params.Provider) == "" {
+		return con.Login(s.Username, s.Password)
+	}
+
+	ts, err := s.resolveTokenSource(ctx)
+	if err != nil {
+		return err
+	}
+	tok, err := ts.Token()
+	if err != nil {
+		return err
+	}
+
+	xclient := oauth.NewXOAuth2Client(s.Username, tok.AccessToken)
+	if err := con.Authenticate(xclient); err != nil {
+		if managed, ok := ts.(*oauth.ManagedTokenSource); ok {
+			managed.InvalidateAccessToken(tok.AccessToken)
+		}
+		return xclient.WrapAuthError(err)
+	}
+	return nil
+}
+
+// SetTokenSource overrides the OAuth2 TokenSource used by s.
+func (s *ServerConn) SetTokenSource(ts oauth2.TokenSource) {
+	s.tokensrc = ts
+}
+
+// Probe dials, authenticates, selects the configured mailbox (read-only), and logs out.
+func (s *ServerConn) Probe(ctx context.Context) error {
+	con, err := defaultDialAndAuth(ctx, s)
+	if err != nil {
+		return err
+	}
+	mailbox := strings.TrimSpace(s.Mailbox)
+	if mailbox == "" {
+		mailbox = "INBOX"
+	}
+	if _, err := con.Select(mailbox, true); err != nil {
+		_ = con.Logout()
+		_ = con.Terminate()
+		return err
+	}
+	return con.Logout()
 }
 
 type fetchSource struct {
@@ -46,21 +127,20 @@ type fetchTarget struct {
 }
 
 func defaultDialAndAuth(ctx context.Context, s *ServerConn) (*client.Client, error) {
-	password := s.Password
-	if s.Provider != "" {
-		if s.tokensrc == nil {
-			if s.account != nil {
-				s.tokensrc = s.account.sharedTokenSource(ctx, s.Username, s.Provider)
-			} else {
-				backend := hassmqtt.NewHassMqttAuthBackend(ctx, s.Username, nil, nil)
-				s.tokensrc = modernauth.NewDeviceAuthTokenSource(ctx, s.Provider, backend)
-			}
-		}
-		tok, err := s.tokensrc.Token()
+	params := s.effectiveOAuthParams()
+	var accessToken string
+	var ts oauth2.TokenSource
+	if strings.TrimSpace(params.Provider) != "" {
+		var err error
+		ts, err = s.resolveTokenSource(ctx)
 		if err != nil {
 			return nil, err
 		}
-		password = tok.AccessToken
+		tok, err := ts.Token()
+		if err != nil {
+			return nil, err
+		}
+		accessToken = tok.AccessToken
 	}
 
 	con, err := client.DialTLS(s.Server, nil)
@@ -68,10 +148,16 @@ func defaultDialAndAuth(ctx context.Context, s *ServerConn) (*client.Client, err
 		return nil, err
 	}
 
-	if s.Provider != "" {
-		err = con.Authenticate(modernauth.NewXoauth2Client(s.Username, password))
+	if strings.TrimSpace(params.Provider) != "" {
+		xclient := oauth.NewXOAuth2Client(s.Username, accessToken)
+		if authErr := con.Authenticate(xclient); authErr != nil {
+			if managed, ok := ts.(*oauth.ManagedTokenSource); ok {
+				managed.InvalidateAccessToken(accessToken)
+			}
+			err = xclient.WrapAuthError(authErr)
+		}
 	} else {
-		err = con.Login(s.Username, password)
+		err = con.Login(s.Username, s.Password)
 	}
 	if err != nil {
 		// Prevent leaking the open TLS connection when authentication fails.

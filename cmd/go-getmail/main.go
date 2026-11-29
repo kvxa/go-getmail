@@ -30,7 +30,6 @@ import (
 	"syscall"
 	"time"
 
-	mqtt "github.com/eclipse/paho.mqtt.golang"
 	"github.com/heroku/rollrus"
 	"github.com/prometheus/client_golang/prometheus"
 	"github.com/prometheus/client_golang/prometheus/promhttp"
@@ -45,6 +44,22 @@ import (
 )
 
 func main() {
+	if len(os.Args) > 1 {
+		switch os.Args[1] {
+		case "auth", "authorize", "-authorize", "--authorize":
+			ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+			err := runAuth(ctx, os.Args[2:], os.Stdin, os.Stdout, os.Stderr)
+			stop()
+			if err != nil {
+				log.Fatal(err)
+			}
+			return
+		case "help", "-h", "--help":
+			printMainUsage(os.Stdout)
+			return
+		}
+	}
+
 	cfg, err := config.Load()
 	if err != nil {
 		log.Fatal(err)
@@ -65,18 +80,6 @@ func main() {
 		log.Warn("Errors will be reported to rollbar.com!")
 	}
 
-	mqttlock := &sync.Mutex{}
-	mqttopts := mqtt.NewClientOptions()
-	if cfg.Broker != nil {
-		if cfg.Broker.ClientID == "" {
-			cfg.Broker.ClientID = "go-getmail"
-		}
-		mqttopts.AddBroker(cfg.Broker.URL)
-		mqttopts.SetClientID(cfg.Broker.ClientID)
-		mqttopts.SetUsername(cfg.Broker.Username)
-		mqttopts.SetPassword(cfg.Broker.Password)
-	}
-
 	runtime.GC()
 
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
@@ -85,7 +88,7 @@ func main() {
 	notifier := notify.New(cfg.Notify)
 	accounts := make([]*mail.Account, 0, len(cfg.Accounts))
 	for _, accCfg := range cfg.Accounts {
-		accounts = append(accounts, mail.NewAccount(ctx, accCfg, notifier, mqttopts, mqttlock))
+		accounts = append(accounts, mail.NewAccount(ctx, accCfg, notifier))
 	}
 
 	var httpServer *http.Server

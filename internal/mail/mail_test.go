@@ -12,6 +12,7 @@ import (
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"path/filepath"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -22,10 +23,12 @@ import (
 	"github.com/emersion/go-imap/backend/memory"
 	client "github.com/emersion/go-imap/client"
 	"github.com/emersion/go-imap/server"
+	"github.com/emersion/go-sasl"
 
 	"github.com/kvxa/go-getmail/internal/config"
 	"github.com/kvxa/go-getmail/internal/filter"
 	"github.com/kvxa/go-getmail/internal/notify"
+	"github.com/kvxa/go-getmail/internal/oauth"
 )
 
 func TestStateNameAndBootstrapHelpers(t *testing.T) {
@@ -290,7 +293,7 @@ func TestEndToEndTwoStageSearchAndRuleRouting(t *testing.T) {
 		},
 	}
 
-	acc := NewAccount(context.Background(), accCfg, nil, nil, nil)
+	acc := NewAccount(context.Background(), accCfg, nil)
 	acc.dialFn = plainDialAndAuth
 
 	if err := acc.handle(); err != nil {
@@ -465,6 +468,30 @@ func (s *memorySMTPServer) handleConn(conn net.Conn) {
 			authed = true
 			authMech = "LOGIN"
 			authUser = string(uBytes)
+			writeLine("235 2.7.0 Authentication successful")
+
+		case strings.HasPrefix(upper, "AUTH XOAUTH2"):
+			initial := strings.TrimSpace(line[len("AUTH XOAUTH2"):])
+			if initial == "" {
+				writeLine("334 ")
+				next, err := r.ReadString('\n')
+				if err != nil {
+					return
+				}
+				initial = strings.TrimSpace(next)
+			}
+			decoded, err := base64.StdEncoding.DecodeString(initial)
+			expectPayload := fmt.Sprintf("user=%s\x01auth=Bearer %s\x01\x01", s.wantUser, s.wantPass)
+			if err != nil || string(decoded) != expectPayload {
+				errChallenge := base64.StdEncoding.EncodeToString([]byte(`{"status":"401","schemes":"Bearer"}`))
+				writeLine("334 " + errChallenge)
+				_, _ = r.ReadString('\n')
+				writeLine("535 5.7.3 Authentication unsuccessful")
+				continue
+			}
+			authed = true
+			authMech = "XOAUTH2"
+			authUser = s.wantUser
 			writeLine("235 2.7.0 Authentication successful")
 
 		case strings.HasPrefix(upper, "MAIL FROM:"):
@@ -699,7 +726,7 @@ func TestEndToEndPureSMTPForwardAndSourceActions(t *testing.T) {
 		},
 	}
 
-	acc := NewAccount(context.Background(), accCfg, nil, nil, nil)
+	acc := NewAccount(context.Background(), accCfg, nil)
 	acc.dialFn = plainDialAndAuth
 
 	// Verify Account.init() succeeds without Target.IMAP and probes Source.SMTP
@@ -800,7 +827,7 @@ func TestEndToEndDualTargetIMAPAndSMTPLoginAuth(t *testing.T) {
 				Mailbox:  "INBOX",
 			},
 		},
-	}, nil, nil, nil)
+	}, nil)
 	acc.dialFn = plainDialAndAuth
 
 	if err := acc.handle(); err != nil {
@@ -819,5 +846,187 @@ func TestEndToEndDualTargetIMAPAndSMTPLoginAuth(t *testing.T) {
 	}
 	if acc.MessagesTotal() != 1 {
 		t.Fatalf("MessagesTotal=%d want 1", acc.MessagesTotal())
+	}
+}
+
+type testXOAuth2SASLServer struct {
+	conn      server.Conn
+	be        *memory.Backend
+	wantUser  string
+	wantToken func() string
+	step      int
+}
+
+func (s *testXOAuth2SASLServer) Next(response []byte) ([]byte, bool, error) {
+	if s.step > 0 {
+		return nil, true, errors.New("XOAUTH2 authentication failed")
+	}
+	s.step = 1
+	expect := fmt.Sprintf("user=%s\x01auth=Bearer %s\x01\x01", s.wantUser, s.wantToken())
+	if string(response) != expect {
+		return []byte(`{"status":"401","schemes":"Bearer"}`), false, nil
+	}
+	user, err := s.be.Login(nil, "username", "password")
+	if err != nil {
+		return nil, true, err
+	}
+	s.conn.Context().State = imap.AuthenticatedState
+	s.conn.Context().User = user
+	return nil, true, nil
+}
+
+func startMemoryXOAuth2IMAPServer(t *testing.T, wantUser string, wantToken func() string) string {
+	t.Helper()
+	be := memory.New()
+	srv := server.New(be)
+	srv.AllowInsecureAuth = true
+	srv.EnableAuth(oauth.XOAuth2Mechanism, func(conn server.Conn) sasl.Server {
+		return &testXOAuth2SASLServer{
+			conn:      conn,
+			be:        be,
+			wantUser:  wantUser,
+			wantToken: wantToken,
+		}
+	})
+
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	go func() {
+		_ = srv.Serve(ln)
+	}()
+	t.Cleanup(func() {
+		_ = srv.Close()
+	})
+	return ln.Addr().String()
+}
+
+func TestEndToEndOutlookXOAuth2IMAPAndSMTPSharedTokenRefresh(t *testing.T) {
+	var (
+		tokenCalls  atomic.Int32
+		activeToken atomic.Value
+	)
+	activeToken.Store("bearer-tok-1")
+
+	tokenSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_ = r.ParseForm()
+		if got := r.Form.Get("client_id"); got != oauth.ThunderbirdClientID {
+			t.Errorf("client_id=%q want %q", got, oauth.ThunderbirdClientID)
+		}
+		tokenCalls.Add(1)
+		w.Header().Set("Content-Type", "application/json")
+		switch r.Form.Get("refresh_token") {
+		case "initial-outlook-rt":
+			_, _ = io.WriteString(w, `{"access_token":"bearer-tok-1","token_type":"Bearer","refresh_token":"rotated-outlook-rt","expires_in":3600}`)
+		case "rotated-outlook-rt":
+			_, _ = io.WriteString(w, `{"access_token":"bearer-tok-2","token_type":"Bearer","refresh_token":"rotated-outlook-rt-2","expires_in":3600}`)
+		default:
+			http.Error(w, `{"error":"invalid_grant"}`, http.StatusBadRequest)
+		}
+	}))
+	defer tokenSrv.Close()
+
+	outlookUser := "user@outlook.com"
+	srcAddr := startMemoryXOAuth2IMAPServer(t, outlookUser, func() string {
+		return activeToken.Load().(string)
+	})
+	clearMemoryInbox(t, srcAddr)
+	seedMailboxMessage(t, srcAddr, "INBOX", nil,
+		"From: noreply@microsoft.com\r\nTo: user@outlook.com\r\nSubject: Security Code 987654\r\n\r\nYour code is 987654.\r\n")
+
+	smtpSrv := startMemorySMTPServer(t, "XOAUTH2", outlookUser, "bearer-tok-1")
+
+	engine, err := filter.NewEngine(&filter.FilterConfig{
+		DefaultAction: "skip",
+		Rules: []filter.RuleConfig{
+			{
+				Name:         "fwd-security-code",
+				Match:        filter.MatchConfig{Subject: "Security Code"},
+				Action:       "forward",
+				ForwardTo:    []string{"archive@target.example.com"},
+				SourceAction: "delete",
+			},
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	tokenFile := filepath.Join(t.TempDir(), "outlook-token.json")
+	imapCfg := config.IMAPServerConfig{
+		Server:       srcAddr,
+		Username:     outlookUser,
+		Provider:     "microsoft",
+		RefreshToken: "initial-outlook-rt",
+		TokenFile:    tokenFile,
+		Mailbox:      "INBOX",
+	}
+	smtpCfg, err := config.ResolveSMTPConfig(imapCfg, config.SMTPServerConfig{
+		Server:  smtpSrv.addr,
+		TLSMode: "none",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	acc := NewAccount(context.Background(), &config.AccountConfig{
+		Name:                  "outlook-xoauth2",
+		EffectiveDeleteSource: true,
+		EffectiveSMTP:         smtpCfg,
+		CompiledFilter:        engine,
+		Source: config.EndpointSourceConfig{
+			IMAP: imapCfg,
+			SMTP: smtpCfg,
+		},
+	}, nil)
+	acc.Source.OAuth.TokenURL = tokenSrv.URL
+	acc.Source.OAuth.HTTPClient = tokenSrv.Client()
+	acc.SMTP.OAuth.TokenURL = tokenSrv.URL
+	acc.SMTP.OAuth.HTTPClient = tokenSrv.Client()
+	acc.dialFn = func(ctx context.Context, s *ServerConn) (*client.Client, error) {
+		c, err := client.Dial(s.Server)
+		if err != nil {
+			return nil, err
+		}
+		if err := s.AuthenticateClient(ctx, c); err != nil {
+			_ = c.Logout()
+			return nil, err
+		}
+		return c, nil
+	}
+
+	if err := acc.handle(); err != nil {
+		t.Fatalf("XOAUTH2 handle failed: %v", err)
+	}
+
+	// IMAP and SMTP must share the single refreshed bearer token without duplicate /token requests.
+	if got := tokenCalls.Load(); got != 1 {
+		t.Fatalf("token endpoint calls=%d want 1", got)
+	}
+	sent := smtpSrv.recorded()
+	if len(sent) != 1 || sent[0].AuthMech != "XOAUTH2" || sent[0].AuthUser != outlookUser {
+		t.Fatalf("unexpected XOAUTH2 SMTP delivery: %+v", sent)
+	}
+
+	persisted, err := oauth.LoadTokenFile(tokenFile)
+	if err != nil {
+		t.Fatalf("LoadTokenFile: %v", err)
+	}
+	if persisted.RefreshToken != "rotated-outlook-rt" {
+		t.Fatalf("persisted RefreshToken=%q want rotated-outlook-rt", persisted.RefreshToken)
+	}
+
+	// Simulate early revocation of bearer-tok-1 on the IMAP server: first attempt fails and invalidates
+	// the cached access token; immediate retry refreshes via rotated-outlook-rt and succeeds.
+	activeToken.Store("bearer-tok-2")
+	if err := acc.handle(); err == nil {
+		t.Fatal("expected first handle after server token rotation to fail with XOAUTH2 401")
+	}
+	if err := acc.handle(); err != nil {
+		t.Fatalf("second handle should auto-refresh invalidated access token and succeed: %v", err)
+	}
+	if got := tokenCalls.Load(); got != 2 {
+		t.Fatalf("token endpoint calls after invalidation=%d want 2", got)
 	}
 }

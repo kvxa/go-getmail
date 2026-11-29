@@ -8,17 +8,14 @@ import (
 	"sync/atomic"
 	"time"
 
-	mqtt "github.com/eclipse/paho.mqtt.golang"
 	idle "github.com/emersion/go-imap-idle"
 	client "github.com/emersion/go-imap/client"
-	"github.com/mback2k/go-modernauth"
-	"github.com/mback2k/go-modernauth/hassmqtt"
 	log "github.com/sirupsen/logrus"
-	"golang.org/x/oauth2"
 
 	"github.com/kvxa/go-getmail/internal/config"
 	"github.com/kvxa/go-getmail/internal/filter"
 	"github.com/kvxa/go-getmail/internal/notify"
+	"github.com/kvxa/go-getmail/internal/oauth"
 )
 
 // State represents the runtime lifecycle state of an Account worker.
@@ -102,10 +99,8 @@ type Account struct {
 	alerting        bool
 	lastConnectWarn time.Time
 	lastHandleWarn  time.Time
-	mqttopts        *mqtt.ClientOptions
-	mqttlock        *sync.Mutex
 	tokenMu         sync.Mutex
-	tokenSources    map[string]oauth2.TokenSource
+	tokenSources    map[string]*oauth.ManagedTokenSource
 	dialFn          DialFunc
 	smtpDialFn      SMTPDialFunc
 }
@@ -127,8 +122,6 @@ func NewAccount(
 	ctx context.Context,
 	cfg *config.AccountConfig,
 	notifier *notify.Notifier,
-	mqttopts *mqtt.ClientOptions,
-	mqttlock *sync.Mutex,
 ) *Account {
 	smtpCfg := cfg.EffectiveSMTP
 	if smtpCfg.Server == "" && strings.TrimSpace(cfg.Source.SMTP.Server) != "" {
@@ -152,6 +145,7 @@ func NewAccount(
 				Username: cfg.Source.IMAP.Username,
 				Password: cfg.Source.IMAP.Password,
 				Provider: cfg.Source.IMAP.Provider,
+				OAuth:    cfg.Source.IMAP.OAuthParams(),
 				Mailbox:  cfg.Source.IMAP.Mailbox,
 			},
 		},
@@ -160,6 +154,7 @@ func NewAccount(
 			Username:    smtpCfg.Username,
 			Password:    smtpCfg.Password,
 			Provider:    smtpCfg.Provider,
+			OAuth:       smtpCfg.OAuthParams(),
 			From:        smtpCfg.From,
 			TLSMode:     smtpCfg.TLSMode,
 			RewriteFrom: smtpCfg.RewriteFrom,
@@ -170,6 +165,7 @@ func NewAccount(
 				Username: cfg.Target.IMAP.Username,
 				Password: cfg.Target.IMAP.Password,
 				Provider: cfg.Target.IMAP.Provider,
+				OAuth:    cfg.Target.IMAP.OAuthParams(),
 				Mailbox:  cfg.Target.IMAP.Mailbox,
 			},
 		},
@@ -178,9 +174,7 @@ func NewAccount(
 		skipped:      filter.NewSkippedTracker(),
 		ctx:          ctx,
 		notifier:     notifier,
-		mqttopts:     mqttopts,
-		mqttlock:     mqttlock,
-		tokenSources: make(map[string]oauth2.TokenSource),
+		tokenSources: make(map[string]*oauth.ManagedTokenSource),
 		dialFn:       defaultDialAndAuth,
 		smtpDialFn:   defaultDialAndAuthSMTP,
 	}
@@ -198,20 +192,26 @@ func (a *Account) hasSourceSMTP() bool {
 	return strings.TrimSpace(a.SMTP.Server) != ""
 }
 
-func (a *Account) sharedTokenSource(ctx context.Context, username, provider string) oauth2.TokenSource {
+func (a *Account) sharedTokenSource(ctx context.Context, p oauth.Params) (*oauth.ManagedTokenSource, error) {
 	a.tokenMu.Lock()
 	defer a.tokenMu.Unlock()
 	if a.tokenSources == nil {
-		a.tokenSources = make(map[string]oauth2.TokenSource)
+		a.tokenSources = make(map[string]*oauth.ManagedTokenSource)
 	}
-	key := provider + "\x00" + username
+	key := p.CacheKey()
 	if ts, ok := a.tokenSources[key]; ok {
-		return ts
+		return ts, nil
 	}
-	backend := hassmqtt.NewHassMqttAuthBackend(ctx, username, a.mqttopts, a.mqttlock)
-	ts := modernauth.NewDeviceAuthTokenSource(ctx, provider, backend)
+	baseCtx := a.ctx
+	if baseCtx == nil {
+		baseCtx = ctx
+	}
+	ts, err := oauth.NewManagedTokenSource(baseCtx, p)
+	if err != nil {
+		return nil, err
+	}
 	a.tokenSources[key] = ts
-	return ts
+	return ts, nil
 }
 
 // State returns the current lifecycle state atomically.

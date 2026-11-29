@@ -11,6 +11,7 @@ import (
 
 	"github.com/kvxa/go-getmail/internal/filter"
 	"github.com/kvxa/go-getmail/internal/notify"
+	"github.com/kvxa/go-getmail/internal/oauth"
 )
 
 // LoggingConfig configures logrus verbosity.
@@ -29,32 +30,64 @@ type RollbarConfig struct {
 	Environment string
 }
 
-// BrokerConfig configures optional MQTT broker credentials for modernauth XOAUTH2.
-type BrokerConfig struct {
-	URL      string
-	ClientID string
-	Username string
-	Password string
-}
-
 // IMAPServerConfig holds connection and authentication settings for an IMAP endpoint.
 type IMAPServerConfig struct {
-	Server   string
-	Username string
-	Password string
-	Provider string
-	Mailbox  string
+	Server       string
+	Username     string
+	Password     string
+	Provider     string
+	ClientID     string
+	ClientSecret string
+	Tenant       string
+	RefreshToken string
+	TokenFile    string
+	Scopes       []string
+	Mailbox      string
+}
+
+// OAuthParams converts IMAPServerConfig fields into oauth.Params.
+func (c IMAPServerConfig) OAuthParams() oauth.Params {
+	return oauth.Params{
+		Provider:     c.Provider,
+		Username:     c.Username,
+		ClientID:     c.ClientID,
+		ClientSecret: c.ClientSecret,
+		Tenant:       c.Tenant,
+		RefreshToken: c.RefreshToken,
+		TokenFile:    c.TokenFile,
+		Scopes:       append([]string(nil), c.Scopes...),
+	}
 }
 
 // SMTPServerConfig holds connection, authentication, and sender settings for an SMTP endpoint.
 type SMTPServerConfig struct {
-	Server      string
-	Username    string
-	Password    string
-	Provider    string
-	From        string
-	TLSMode     string
-	RewriteFrom bool
+	Server       string
+	Username     string
+	Password     string
+	Provider     string
+	ClientID     string
+	ClientSecret string
+	Tenant       string
+	RefreshToken string
+	TokenFile    string
+	Scopes       []string
+	From         string
+	TLSMode      string
+	RewriteFrom  bool
+}
+
+// OAuthParams converts SMTPServerConfig fields into oauth.Params.
+func (c SMTPServerConfig) OAuthParams() oauth.Params {
+	return oauth.Params{
+		Provider:     c.Provider,
+		Username:     c.Username,
+		ClientID:     c.ClientID,
+		ClientSecret: c.ClientSecret,
+		Tenant:       c.Tenant,
+		RefreshToken: c.RefreshToken,
+		TokenFile:    c.TokenFile,
+		Scopes:       append([]string(nil), c.Scopes...),
+	}
 }
 
 // NormalizeSMTPTLSMode maps user-configured SMTP TLS modes onto canonical values.
@@ -79,15 +112,29 @@ func ResolveSMTPConfig(imapCfg IMAPServerConfig, smtpCfg SMTPServerConfig) (SMTP
 	if err != nil {
 		return SMTPServerConfig{}, err
 	}
+	smtpProvider, err := oauth.NormalizeProvider(smtpCfg.Provider)
+	if err != nil {
+		return SMTPServerConfig{}, fmt.Errorf("Source.SMTP: %w", err)
+	}
+	imapProvider, err := oauth.NormalizeProvider(imapCfg.Provider)
+	if err != nil {
+		return SMTPServerConfig{}, fmt.Errorf("Source.IMAP: %w", err)
+	}
 
 	resolved := SMTPServerConfig{
-		Server:      strings.TrimSpace(smtpCfg.Server),
-		Username:    strings.TrimSpace(smtpCfg.Username),
-		Password:    smtpCfg.Password,
-		Provider:    strings.TrimSpace(smtpCfg.Provider),
-		From:        strings.TrimSpace(smtpCfg.From),
-		TLSMode:     tlsMode,
-		RewriteFrom: smtpCfg.RewriteFrom,
+		Server:       strings.TrimSpace(smtpCfg.Server),
+		Username:     strings.TrimSpace(smtpCfg.Username),
+		Password:     smtpCfg.Password,
+		Provider:     smtpProvider,
+		ClientID:     strings.TrimSpace(smtpCfg.ClientID),
+		ClientSecret: smtpCfg.ClientSecret,
+		Tenant:       strings.TrimSpace(smtpCfg.Tenant),
+		RefreshToken: strings.TrimSpace(smtpCfg.RefreshToken),
+		TokenFile:    strings.TrimSpace(smtpCfg.TokenFile),
+		Scopes:       append([]string(nil), smtpCfg.Scopes...),
+		From:         strings.TrimSpace(smtpCfg.From),
+		TLSMode:      tlsMode,
+		RewriteFrom:  smtpCfg.RewriteFrom,
 	}
 	if resolved.Server == "" {
 		return resolved, nil
@@ -103,8 +150,34 @@ func ResolveSMTPConfig(imapCfg IMAPServerConfig, smtpCfg SMTPServerConfig) (SMTP
 	}
 	if resolved.Password == "" && resolved.Provider == "" {
 		resolved.Password = imapCfg.Password
-		resolved.Provider = strings.TrimSpace(imapCfg.Provider)
+		resolved.Provider = imapProvider
 	}
+	if resolved.Provider != "" {
+		if resolved.Provider == imapProvider && strings.EqualFold(resolved.Username, strings.TrimSpace(imapCfg.Username)) {
+			if resolved.ClientID == "" {
+				resolved.ClientID = strings.TrimSpace(imapCfg.ClientID)
+			}
+			if resolved.ClientSecret == "" {
+				resolved.ClientSecret = imapCfg.ClientSecret
+			}
+			if resolved.Tenant == "" {
+				resolved.Tenant = strings.TrimSpace(imapCfg.Tenant)
+			}
+			if resolved.RefreshToken == "" {
+				resolved.RefreshToken = strings.TrimSpace(imapCfg.RefreshToken)
+			}
+			if resolved.TokenFile == "" {
+				resolved.TokenFile = strings.TrimSpace(imapCfg.TokenFile)
+			}
+			if len(resolved.Scopes) == 0 && len(imapCfg.Scopes) > 0 {
+				resolved.Scopes = append([]string(nil), imapCfg.Scopes...)
+			}
+		}
+		if _, err := oauth.ResolveParams(resolved.OAuthParams()); err != nil {
+			return SMTPServerConfig{}, fmt.Errorf("Source.SMTP: %w", err)
+		}
+	}
+
 	if resolved.From == "" {
 		resolved.From = resolved.Username
 	}
@@ -177,7 +250,6 @@ type Config struct {
 	Metrics *MetricsConfig
 	Rollbar *RollbarConfig
 	Notify  *notify.Config
-	Broker  *BrokerConfig
 }
 
 // Load reads configuration from CLI arg (os.Args[1]) or standard search paths.
@@ -192,6 +264,16 @@ func Load() (*Config, error) {
 // LoadFrom loads, normalizes, and validates configuration from a specific path
 // (or default search paths when configFile is empty).
 func LoadFrom(configFile string) (*Config, error) {
+	return loadConfig(configFile, true)
+}
+
+// LoadForAuth loads and validates configuration for interactive OAuth2 authorization,
+// permitting accounts that have not yet populated TokenFile or RefreshToken.
+func LoadForAuth(configFile string) (*Config, error) {
+	return loadConfig(configFile, false)
+}
+
+func loadConfig(configFile string, requireOAuthToken bool) (*Config, error) {
 	vpr := viper.New()
 	vpr.SetConfigName("go-getmail")
 	vpr.SetDefault("DeleteSource", true)
@@ -237,7 +319,7 @@ func LoadFrom(configFile string) (*Config, error) {
 	}
 
 	normalizeOptionalSections(vpr, &cfg)
-	if err := resolveAndValidate(&cfg); err != nil {
+	if err := resolveAndValidate(&cfg, requireOAuthToken); err != nil {
 		return nil, err
 	}
 	return &cfg, nil
@@ -323,6 +405,12 @@ func expandIMAPConfig(prefix string, imap *IMAPServerConfig) error {
 		{prefix + ".Server", &imap.Server},
 		{prefix + ".Username", &imap.Username},
 		{prefix + ".Password", &imap.Password},
+		{prefix + ".Provider", &imap.Provider},
+		{prefix + ".ClientID", &imap.ClientID},
+		{prefix + ".ClientSecret", &imap.ClientSecret},
+		{prefix + ".Tenant", &imap.Tenant},
+		{prefix + ".RefreshToken", &imap.RefreshToken},
+		{prefix + ".TokenFile", &imap.TokenFile},
 		{prefix + ".Mailbox", &imap.Mailbox},
 	}
 	for _, f := range fields {
@@ -341,6 +429,12 @@ func expandSMTPConfig(prefix string, smtp *SMTPServerConfig) error {
 		{prefix + ".Server", &smtp.Server},
 		{prefix + ".Username", &smtp.Username},
 		{prefix + ".Password", &smtp.Password},
+		{prefix + ".Provider", &smtp.Provider},
+		{prefix + ".ClientID", &smtp.ClientID},
+		{prefix + ".ClientSecret", &smtp.ClientSecret},
+		{prefix + ".Tenant", &smtp.Tenant},
+		{prefix + ".RefreshToken", &smtp.RefreshToken},
+		{prefix + ".TokenFile", &smtp.TokenFile},
 		{prefix + ".From", &smtp.From},
 	}
 	for _, f := range fields {
@@ -394,22 +488,6 @@ func expandConfigEnvPlaceholders(cfg *Config) error {
 		}
 		if err := expandIMAPConfig(fmt.Sprintf("account %q Target.IMAP", name), &acc.Target.IMAP); err != nil {
 			return err
-		}
-	}
-
-	if cfg.Broker != nil {
-		for _, f := range []struct {
-			name string
-			ptr  *string
-		}{
-			{"Broker.URL", &cfg.Broker.URL},
-			{"Broker.ClientID", &cfg.Broker.ClientID},
-			{"Broker.Username", &cfg.Broker.Username},
-			{"Broker.Password", &cfg.Broker.Password},
-		} {
-			if err := expandField(f.name, f.ptr); err != nil {
-				return err
-			}
 		}
 	}
 
@@ -513,7 +591,35 @@ func normalizeOptionalSections(vpr *viper.Viper, cfg *Config) {
 	}
 }
 
-func resolveAndValidate(cfg *Config) error {
+func normalizeAndValidateIMAP(label string, imap *IMAPServerConfig, requireOAuthToken bool) error {
+	provider, err := oauth.NormalizeProvider(imap.Provider)
+	if err != nil {
+		return fmt.Errorf("%s: %w", label, err)
+	}
+	imap.Provider = provider
+	imap.ClientID = strings.TrimSpace(imap.ClientID)
+	imap.Tenant = strings.TrimSpace(imap.Tenant)
+	imap.RefreshToken = strings.TrimSpace(imap.RefreshToken)
+	imap.TokenFile = strings.TrimSpace(imap.TokenFile)
+
+	if provider == "" {
+		return nil
+	}
+	if _, err := oauth.ResolveParams(imap.OAuthParams()); err != nil {
+		return fmt.Errorf("%s: %w", label, err)
+	}
+	if strings.TrimSpace(imap.Server) != "" {
+		if strings.TrimSpace(imap.Username) == "" {
+			return fmt.Errorf("%s: Username is required when Provider is set", label)
+		}
+		if requireOAuthToken && imap.TokenFile == "" && imap.RefreshToken == "" {
+			return fmt.Errorf("%s: Provider %q requires TokenFile or RefreshToken", label, provider)
+		}
+	}
+	return nil
+}
+
+func resolveAndValidate(cfg *Config, requireOAuthToken bool) error {
 	if err := expandConfigEnvPlaceholders(cfg); err != nil {
 		return err
 	}
@@ -582,9 +688,20 @@ func resolveAndValidate(cfg *Config) error {
 		}
 		acc.CompiledFilter = engine
 
+		if err := normalizeAndValidateIMAP("Source.IMAP", &acc.Source.IMAP, requireOAuthToken); err != nil {
+			return fmt.Errorf("account %q: %w", acc.Name, err)
+		}
+		if err := normalizeAndValidateIMAP("Target.IMAP", &acc.Target.IMAP, requireOAuthToken); err != nil {
+			return fmt.Errorf("account %q: %w", acc.Name, err)
+		}
+
 		resolvedSMTP, err := ResolveSMTPConfig(acc.Source.IMAP, acc.Source.SMTP)
 		if err != nil {
 			return fmt.Errorf("account %q: %w", acc.Name, err)
+		}
+		if resolvedSMTP.Server != "" && resolvedSMTP.Provider != "" && requireOAuthToken &&
+			resolvedSMTP.TokenFile == "" && resolvedSMTP.RefreshToken == "" {
+			return fmt.Errorf("account %q: Source.SMTP: Provider %q requires TokenFile or RefreshToken", acc.Name, resolvedSMTP.Provider)
 		}
 		acc.EffectiveSMTP = resolvedSMTP
 
