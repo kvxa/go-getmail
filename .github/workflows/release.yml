@@ -37,7 +37,7 @@ jobs:
             os="${target%/*}"
             arch="${target#*/}"
             stage="build-${os}-${arch}/go-getmail-${VERSION}-${os}-${arch}"
-            mkdir -p "${stage}/configs"
+            mkdir -p "${stage}/configs" "${stage}/docs"
 
             CGO_ENABLED=0 GOOS="${os}" GOARCH="${arch}" \
               go build -trimpath -ldflags="-s -w" \
@@ -45,6 +45,7 @@ jobs:
 
             cp LICENSE README.md README.en.md "${stage}/"
             cp configs/go-getmail.example.yaml "${stage}/configs/"
+            cp docs/*.md "${stage}/docs/"
 
             archive="go-getmail-${VERSION}-${os}-${arch}.tar.gz"
             tar -C "build-${os}-${arch}" -czf "dist/${archive}" "go-getmail-${VERSION}-${os}-${arch}"
