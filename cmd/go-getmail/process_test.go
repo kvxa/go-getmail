@@ -183,8 +183,9 @@ func TestAuthCLISubcommandStandaloneAndConfigModes(t *testing.T) {
 		if err != nil {
 			t.Fatalf("runAuth standalone failed: %v\nstderr=%s", err, stderr.String())
 		}
-		if !strings.Contains(stdout.String(), "RefreshToken: mock-refresh-token") {
-			t.Fatalf("expected RefreshToken in stdout, got:\n%s", stdout.String())
+		if !strings.Contains(stdout.String(), "------------------------------------------------------------") ||
+			!strings.Contains(stdout.String(), "RefreshToken:\n\nmock-refresh-token\n") {
+			t.Fatalf("expected framed RefreshToken in stdout, got:\n%s", stdout.String())
 		}
 	})
 

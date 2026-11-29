@@ -133,6 +133,7 @@ func authorizeManualAuthCode(
 		return nil, err
 	}
 
+	_, _ = fmt.Fprintln(out, "\nExchanging authorization code for token...")
 	tok, err := confCopy.Exchange(ctx, code, oauth2.VerifierOption(verifier))
 	if err != nil {
 		return nil, fmt.Errorf("exchange authorization code: %w", err)
@@ -263,6 +264,7 @@ func authorizeLocalhost(
 		code = res.code
 	}
 
+	_, _ = fmt.Fprintln(out, "\nExchanging authorization code for token...")
 	tok, err := confCopy.Exchange(ctx, code, oauth2.VerifierOption(verifier))
 	if err != nil {
 		return nil, fmt.Errorf("exchange authorization code: %w", err)

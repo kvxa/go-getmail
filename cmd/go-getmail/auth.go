@@ -155,18 +155,24 @@ func runAuthWithOverrides(
 			return fmt.Errorf("%s: %w", target.label, err)
 		}
 
+		const divider = "------------------------------------------------------------"
+		_, _ = fmt.Fprintf(stdout, "\n%s\nAuthorization succeeded for %s\n", divider, target.params.Username)
+
 		if target.params.TokenFile != "" {
 			if err := oauth.SaveTokenFile(target.params.TokenFile, target.params, tok); err != nil {
 				return fmt.Errorf("%s: %w", target.label, err)
 			}
-			_, _ = fmt.Fprintf(stdout, "Saved OAuth2 token to %s\n", target.params.TokenFile)
+			_, _ = fmt.Fprintf(stdout, "\nSaved OAuth2 token to:\n  %s\n", target.params.TokenFile)
 		}
 
 		if *printRefreshToken || target.params.TokenFile == "" {
-			_, _ = fmt.Fprintf(stdout, "RefreshToken: %s\n", tok.RefreshToken)
+			_, _ = fmt.Fprintf(stdout, "\nRefreshToken:\n\n%s\n", tok.RefreshToken)
 		}
 
+		_, _ = fmt.Fprintf(stdout, "\n%s\n", divider)
+
 		if *testConn {
+			_, _ = fmt.Fprintln(stdout)
 			if err := probeAuthorizedEndpoints(ctx, target, tok, stdout); err != nil {
 				return fmt.Errorf("%s connection test failed: %w", target.label, err)
 			}
