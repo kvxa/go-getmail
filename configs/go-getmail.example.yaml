@@ -99,7 +99,7 @@ Accounts:
         Server: smtp-source.example.com:465 # 端口 465 默认隐式 TLS，587 等端口默认 STARTTLS
         # Username / Password / Provider / RefreshToken / TokenFile / From 省略时自动复用 Source.IMAP 凭据
         # TLSMode: auto                     # auto | tls | starttls | none
-        # RewriteFrom: false                # 设为 true 时改写 From 为当前邮箱并写入 Reply-To
+        # RewriteFrom: false                # 设为 true 时改写 From 为当前邮箱，原发件人写入 X-Original-From 并移除 Reply-To
     Target:
       IMAP:
         Server: imap-target.example.com:993

@@ -634,7 +634,7 @@ func TestPrepareSMTPForwardGmailRawLoopAndRewriteFrom(t *testing.T) {
 		}
 	})
 
-	t.Run("RewriteFrom rewrites From while keeping original body and Reply-To", func(t *testing.T) {
+	t.Run("RewriteFrom rewrites From without injecting external Reply-To", func(t *testing.T) {
 		payload, active, err := PrepareSMTPForward([]byte(origRaw), ForwardBuildOptions{
 			SenderEmail: "user@source.example.com",
 			Recipients:  []string{"dest@target.example.com"},
@@ -648,11 +648,48 @@ func TestPrepareSMTPForwardGmailRawLoopAndRewriteFrom(t *testing.T) {
 		if !strings.Contains(got, `From: "Billing Team (billing@vendor.com)" <user@source.example.com>`) {
 			t.Fatalf("expected rewritten From header, got:\n%s", got)
 		}
-		if !strings.Contains(got, "Reply-To: Billing Team <billing@vendor.com>\r\n") {
-			t.Fatalf("expected Reply-To preserving original sender, got:\n%s", got)
+		if !strings.Contains(got, "X-Original-From: Billing Team <billing@vendor.com>\r\n") {
+			t.Fatalf("expected X-Original-From preserving original sender, got:\n%s", got)
+		}
+		if strings.Contains(got, "\nReply-To:") || strings.HasPrefix(got, "Reply-To:") {
+			t.Fatalf("expected no Reply-To header when RewriteFrom=true, got:\n%s", got)
 		}
 		if !strings.HasSuffix(got, "\r\n\r\nExact body bytes preserved.\r\n") {
 			t.Fatalf("expected MIME body preserved intact, got:\n%s", got)
+		}
+	})
+
+	t.Run("RewriteFrom moves folded external Reply-To into X-Original-Reply-To", func(t *testing.T) {
+		rawWithReplyTo := "From: Rewards <noreply@nxrewards.com>\r\n" +
+			"Reply-To: Customer Service\r\n" +
+			" <support@completesavings.co.uk>\r\n" +
+			"To: user@att.net\r\n" +
+			"Subject: Monthly Reward\r\n" +
+			"\r\n" +
+			"Reward body.\r\n"
+
+		payload, active, err := PrepareSMTPForward([]byte(rawWithReplyTo), ForwardBuildOptions{
+			SenderEmail: "user@att.net",
+			Recipients:  []string{"dest@target.example.com"},
+			RewriteFrom: true,
+			Now:         fixedNow,
+		})
+		if err != nil || len(active) != 1 {
+			t.Fatalf("err=%v active=%v", err, active)
+		}
+		got := string(payload)
+		if !strings.Contains(got, `From: "Rewards (noreply@nxrewards.com)" <user@att.net>`) {
+			t.Fatalf("expected rewritten From header, got:\n%s", got)
+		}
+		if !strings.Contains(got, "X-Original-From: Rewards <noreply@nxrewards.com>\r\n") {
+			t.Fatalf("expected X-Original-From header, got:\n%s", got)
+		}
+		if !strings.Contains(got, "X-Original-Reply-To: Customer Service <support@completesavings.co.uk>\r\n") {
+			t.Fatalf("expected X-Original-Reply-To header, got:\n%s", got)
+		}
+		if strings.Contains(got, "\nReply-To:") || strings.HasPrefix(got, "Reply-To:") ||
+			strings.Contains(got, " <support@completesavings.co.uk>\r\nTo:") {
+			t.Fatalf("expected original folded Reply-To header to be stripped completely, got:\n%s", got)
 		}
 	})
 }
@@ -1028,5 +1065,149 @@ func TestEndToEndOutlookXOAuth2IMAPAndSMTPSharedTokenRefresh(t *testing.T) {
 	}
 	if got := tokenCalls.Load(); got != 2 {
 		t.Fatalf("token endpoint calls after invalidation=%d want 2", got)
+	}
+}
+
+type idleTimeoutListener struct {
+	net.Listener
+	readIdleTimeout time.Duration
+	doneCount       *atomic.Int32
+}
+
+func (l *idleTimeoutListener) Accept() (net.Conn, error) {
+	c, err := l.Listener.Accept()
+	if err != nil {
+		return nil, err
+	}
+	return &idleTimeoutConn{
+		Conn:            c,
+		readIdleTimeout: l.readIdleTimeout,
+		doneCount:       l.doneCount,
+	}, nil
+}
+
+type idleTimeoutConn struct {
+	net.Conn
+	readIdleTimeout time.Duration
+	doneCount       *atomic.Int32
+}
+
+func (c *idleTimeoutConn) Read(p []byte) (int, error) {
+	if c.readIdleTimeout > 0 {
+		_ = c.Conn.SetReadDeadline(time.Now().Add(c.readIdleTimeout))
+	}
+	n, err := c.Conn.Read(p)
+	if n > 0 && bytes.Contains(bytes.ToUpper(p[:n]), []byte("DONE\r\n")) {
+		c.doneCount.Add(1)
+	}
+	if err != nil {
+		_ = c.Conn.Close()
+	}
+	return n, err
+}
+
+func TestIdleWatchRenewsBeforeServerTimeout(t *testing.T) {
+	var doneCount atomic.Int32
+	be := memory.New()
+	srv := server.New(be)
+	srv.AllowInsecureAuth = true
+
+	rawLn, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	srcAddr := rawLn.Addr().String()
+
+	wrappedLn := &idleTimeoutListener{
+		Listener:        rawLn,
+		readIdleTimeout: 0,
+		doneCount:       &doneCount,
+	}
+	go func() {
+		_ = srv.Serve(wrappedLn)
+	}()
+	t.Cleanup(func() {
+		_ = srv.Close()
+	})
+	clearMemoryInbox(t, srcAddr)
+
+	// Start a second server that strictly drops idle connections after 180ms without client traffic.
+	rawIdleLn, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	strictSrv := server.New(be)
+	strictSrv.AllowInsecureAuth = true
+	strictLn := &idleTimeoutListener{
+		Listener:        rawIdleLn,
+		readIdleTimeout: 180 * time.Millisecond,
+		doneCount:       &doneCount,
+	}
+	go func() {
+		_ = strictSrv.Serve(strictLn)
+	}()
+	t.Cleanup(func() {
+		_ = strictSrv.Close()
+	})
+	strictAddr := rawIdleLn.Addr().String()
+
+	smtpSrv := startMemorySMTPServer(t, "PLAIN", "user@att.net", "password")
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	acc := NewAccount(ctx, &config.AccountConfig{
+		Name:                    "att-idle",
+		EffectiveDeleteSource:   true,
+		EffectiveReconnectDelay: 5,
+		Source: config.EndpointSourceConfig{
+			IMAP: config.IMAPServerConfig{
+				Server:   strictAddr,
+				Username: "username",
+				Password: "password",
+				Mailbox:  "INBOX",
+			},
+			SMTP: config.SMTPServerConfig{
+				Server:   smtpSrv.addr,
+				Username: "user@att.net",
+				Password: "password",
+				TLSMode:  "none",
+			},
+		},
+	}, nil)
+	acc.dialFn = plainDialAndAuth
+
+	if err := acc.init(); err != nil {
+		t.Fatalf("init: %v", err)
+	}
+	if acc.Source.idle.LogoutTimeout != 4*time.Minute {
+		t.Fatalf("default LogoutTimeout=%s want 4m0s", acc.Source.idle.LogoutTimeout)
+	}
+	_ = acc.close()
+
+	doneCount.Store(0)
+	acc.idleLogoutTimeout = 40 * time.Millisecond
+	runDone := make(chan error, 1)
+	go func() {
+		runDone <- acc.Run()
+	}()
+
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) && doneCount.Load() < 4 {
+		time.Sleep(15 * time.Millisecond)
+	}
+	if got := doneCount.Load(); got < 4 {
+		cancel()
+		<-runDone
+		t.Fatalf("expected IDLE DONE renewal at least 4 times without server disconnect, got %d", got)
+	}
+	if st := acc.State(); st != WatchingState {
+		cancel()
+		<-runDone
+		t.Fatalf("expected account to remain in WatchingState across IDLE renewals, got %s", StateName(st))
+	}
+
+	cancel()
+	if err := <-runDone; !errors.Is(err, context.Canceled) {
+		t.Fatalf("Run exit err=%v want context.Canceled", err)
 	}
 }

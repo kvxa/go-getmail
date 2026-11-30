@@ -69,7 +69,7 @@
 | `Provider` | 继承 `Source.IMAP.Provider` | OAuth2 提供方，同账号继承 `Source.IMAP` 的 OAuth2 参数并共享续期 |
 | `From` | 继承 `Source.SMTP.Username` | `MAIL FROM` 与 `Resent-From` 地址（用户名非邮箱格式时必填） |
 | `TLSMode` | `"auto"` | `auto`（`465` 隐式 TLS，其余端口 `STARTTLS`）、`tls`、`starttls`、`none` |
-| `RewriteFrom` | `false` | `true` 时将 `From` 改写为当前发件地址，原发件人写入显示名、`X-Original-From` 与 `Reply-To` |
+| `RewriteFrom` | `false` | `true` 时将 `From` 改写为当前发件地址，原发件人保留在显示名与 `X-Original-From`，原 `Reply-To` 移入 `X-Original-Reply-To` |
 
 ## Outlook 个人与企业 OAuth2 认证
 

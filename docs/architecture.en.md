@@ -65,7 +65,7 @@
 
 Each entry under `Accounts` runs in an isolated goroutine in four steps:
 
-1. Connection and `IDLE` watch: Tests endpoint logins, watches the source mailbox with IMAP `IDLE`, and waits `HandleDelay` seconds after updates (new updates during an active pass set `pending` for an immediate follow-up run).
+1. Connection and `IDLE` watch: Tests endpoint logins and watches the source mailbox with IMAP `IDLE` (renewed every `4` minutes). It waits `HandleDelay` seconds after updates, and new updates during an active pass set `pending` for an immediate follow-up run.
 2. Stage 1 server pre-filter (`Search`): Runs `UID SEARCH` on the source server and skips UIDs recorded under the active `UIDVALIDITY`.
 3. Stage 2 header evaluation (`Filter`): Reads `BODY.PEEK[HEADER]`, `FLAGS`, and `RFC822.SIZE` (keeping mail unread), decodes RFC 2047 headers (`UTF-8`, `GBK`, `GB18030`, `Big5`), and evaluates `Filter.Rules`.
 4. Delivery and source cleanup: Reads `BODY.PEEK[]` for `forward` UIDs, delivers mail to `Target.IMAP` or `Source.SMTP`, and keeps, archives, or deletes source messages.
@@ -80,7 +80,7 @@ Each entry under `Accounts` runs in an isolated goroutine in four steps:
 ### Raw SMTP Auto-Forwarding and Loop Guard
 
 - Byte preservation: When `RewriteFrom` is `false`, `go-getmail` keeps original headers, DKIM signatures, and MIME bodies intact and prepends `Resent-*`, `X-Forwarded-To`, `X-Forwarded-For`, and `Auto-Submitted: auto-forwarded`.
-- `From` rewrite: When `RewriteFrom` is `true`, `go-getmail` sets `From` to the sender address and records the original sender in the display name, `X-Original-From`, and `Reply-To`.
+- `From` rewrite: When `RewriteFrom` is `true`, `go-getmail` sets `From` to the sender address and records the original sender in the display name and `X-Original-From`. It also moves any original `Reply-To` value to `X-Original-Reply-To` and removes `Reply-To`.
 - Loop suppression: `go-getmail` removes recipients that match the sender address or appear in `X-Forwarded-To`, `X-Forwarded-For`, or `X-Loop`. If no recipient remains, `go-getmail` records the UID as skipped.
 
 ### OAuth2 Token Renewal and Live Reload

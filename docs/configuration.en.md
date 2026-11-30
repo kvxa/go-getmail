@@ -69,7 +69,7 @@ When all `forward` rules in an account use `ForwardTo` over SMTP, you can omit `
 | `Provider` | `Source.IMAP.Provider` | OAuth2 provider (inherits OAuth2 parameters and shares renewal with `Source.IMAP`) |
 | `From` | `Source.SMTP.Username` | `MAIL FROM` and `Resent-From` address (required when `Username` is not an email) |
 | `TLSMode` | `"auto"` | `auto` (implicit TLS on `465`, `STARTTLS` on other ports), `tls`, `starttls`, `none` |
-| `RewriteFrom` | `false` | Rewrite `From` to `Source.SMTP.From` and store original sender in `Reply-To` and `X-Original-From` |
+| `RewriteFrom` | `false` | Rewrite `From` to `Source.SMTP.From`, store the original sender in `X-Original-From`, and move `Reply-To` to `X-Original-Reply-To` |
 
 ## OAuth2 Authentication for Outlook and Microsoft 365
 

@@ -93,16 +93,17 @@ type Account struct {
 	archiveTotal  atomic.Uint64
 	deleteTotal   atomic.Uint64
 
-	ctx             context.Context
-	notifier        *notify.Notifier
-	failureCount    int
-	alerting        bool
-	lastConnectWarn time.Time
-	lastHandleWarn  time.Time
-	tokenMu         sync.Mutex
-	tokenSources    map[string]*oauth.ManagedTokenSource
-	dialFn          DialFunc
-	smtpDialFn      SMTPDialFunc
+	ctx               context.Context
+	notifier          *notify.Notifier
+	failureCount      int
+	alerting          bool
+	lastConnectWarn   time.Time
+	lastHandleWarn    time.Time
+	tokenMu           sync.Mutex
+	tokenSources      map[string]*oauth.ManagedTokenSource
+	dialFn            DialFunc
+	smtpDialFn        SMTPDialFunc
+	idleLogoutTimeout time.Duration
 }
 
 type messageHandlingError struct {
@@ -308,9 +309,9 @@ func (a *Account) Run() error {
 			if a.ctx.Err() != nil {
 				return a.ctx.Err()
 			}
-			a.log().Error(err)
 			var handlingErr messageHandlingError
 			if errors.As(err, &handlingErr) {
+				a.log().Error(err)
 				a.notifyMessageHandlingFailure(handlingErr.err)
 			}
 		}
@@ -388,6 +389,22 @@ func (a *Account) watch() error {
 		idleErrors <- a.Source.idle.IdleWithFallback(ctx.Done(), 0)
 	}()
 
+	stopIdle := func() {
+		cancel()
+		if a.Source.idleconn == nil {
+			<-idleErrors
+			return
+		}
+		waitTimer := time.NewTimer(5 * time.Second)
+		defer waitTimer.Stop()
+		select {
+		case <-idleErrors:
+		case <-waitTimer.C:
+			_ = a.Source.idleconn.Terminate()
+			<-idleErrors
+		}
+	}
+
 	var timer *time.Timer
 	var timerC <-chan time.Time
 	stopTimer := func() {
@@ -451,6 +468,7 @@ func (a *Account) watch() error {
 		select {
 		case <-ctx.Done():
 			a.log().Info("Shutdown requested, stopping idle watch")
+			stopIdle()
 			return ctx.Err()
 		case update := <-a.Source.updates:
 			a.log().Infof("New update: %#v", update)
@@ -477,6 +495,7 @@ func (a *Account) watch() error {
 			}
 			if a.HandleDelay <= 0 {
 				if err := runHandle(); err != nil {
+					stopIdle()
 					return messageHandlingError{err: err}
 				}
 				continue
@@ -489,6 +508,7 @@ func (a *Account) watch() error {
 				continue
 			}
 			if err := runHandle(); err != nil {
+				stopIdle()
 				return messageHandlingError{err: err}
 			}
 		case err := <-idleErrors:

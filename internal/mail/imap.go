@@ -208,6 +208,8 @@ func (s *fetchSource) selectIDLE() (*client.MailboxUpdate, error) {
 	return &client.MailboxUpdate{Mailbox: status}, err
 }
 
+const defaultIdleLogoutTimeout = 4 * time.Minute
+
 func (s *fetchSource) initIDLE() error {
 	update, err := s.selectIDLE()
 	if err != nil {
@@ -217,6 +219,11 @@ func (s *fetchSource) initIDLE() error {
 	updates <- update
 
 	s.idle = idle.NewClient(s.idleconn)
+	if s.account != nil && s.account.idleLogoutTimeout > 0 {
+		s.idle.LogoutTimeout = s.account.idleLogoutTimeout
+	} else {
+		s.idle.LogoutTimeout = defaultIdleLogoutTimeout
+	}
 	s.idleconn.Updates = updates
 	s.updates = updates
 	return nil
@@ -236,10 +243,14 @@ func (s *fetchSource) closeIDLE() error {
 	if s.idleconn == nil {
 		return nil
 	}
-	defer func() {
-		s.idleconn = nil
-	}()
-	return s.idleconn.Logout()
+	con := s.idleconn
+	s.idleconn = nil
+	select {
+	case <-con.LoggedOut():
+		return con.Terminate()
+	default:
+		return con.Logout()
+	}
 }
 
 // handle executes one full synchronization pass (Stage 1 IMAP SEARCH + Stage 2 YAML Rules).

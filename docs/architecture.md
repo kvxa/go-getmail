@@ -65,7 +65,7 @@
 
 每个 `Accounts` 条目在独立协程内按四步循环运行：
 
-1. 连接探测与 `IDLE` 监听：依次验证源 IMAP、目标 IMAP 与源 SMTP 登录，随后在源邮箱开启只读连接执行 IMAP `IDLE`。收到变动后等待 `HandleDelay` 秒防抖；处理期间到达的新变动标记为 `pending`，当前轮次结束后立即补跑。
+1. 连接探测与 `IDLE` 监听：依次验证源 IMAP、目标 IMAP 与源 SMTP 登录，随后在源邮箱开启只读连接执行 IMAP `IDLE`（每 `4` 分钟续期一次）。收到变动后等待 `HandleDelay` 秒防抖；处理期间到达的新变动标记为 `pending`，当前轮次结束后立即补跑。
 2. 服务端预筛（`Search`）：执行 `UID SEARCH`（默认排除 `\Deleted`），过滤当前 `UIDVALIDITY` 周期内已跳过的 UID；`UIDVALIDITY` 变化时自动重置游标。
 3. 规则求值（`Filter`）：拉取候选 UID 的 `BODY.PEEK[HEADER]`、`FLAGS` 与 `RFC822.SIZE`（保留未读状态），解码 RFC 2047 邮件头（`UTF-8`、`GBK`、`GB18030`、`Big5`），按顺序匹配 `Filter.Rules`。
 4. 正文投递与源端清理：对 `forward` 邮件拉取 `BODY.PEEK[]`，投递目标 IMAP（剥离 `\Deleted`、`\Recent`、`\Seen` 标志）或源 SMTP，再按 `SourceAction` 或 `DeleteSource` 保留、归档或删除源邮件。
@@ -80,7 +80,7 @@
 ### 原样 SMTP 转发与防环
 
 - 原始报文保留：`RewriteFrom: false` 时保留原始邮件头、DKIM 签名与 MIME 正文字节，在顶部前置写入 `Resent-*`、`X-Forwarded-To`、`X-Forwarded-For` 与 `Auto-Submitted: auto-forwarded`。
-- `From` 改写：`RewriteFrom: true` 时将 `From` 改写为当前发件地址，原发件人保留在显示名、`X-Original-From` 与 `Reply-To` 中。
+- `From` 改写：`RewriteFrom: true` 时将 `From` 改写为当前发件地址，原发件人保留在显示名与 `X-Original-From` 中，原 `Reply-To` 移入 `X-Original-Reply-To` 并从外发邮件头移除。
 - 环路抑制：扫描 `X-Forwarded-To`、`X-Forwarded-For`、`X-Loop` 及当前发件人地址，剔除已在转发链中的收件人；全部收件人均被剔除时将该 UID 记入跳过集合。
 
 ### OAuth2 续期与热恢复

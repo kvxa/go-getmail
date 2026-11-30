@@ -550,10 +550,20 @@ func filterLoopSafeRecipients(headers textproto.MIMEHeader, senderEmail string, 
 }
 
 func rewriteHeaderBlockFrom(rawHeaderBlock []byte, parsed textproto.MIMEHeader, senderEmail string) []byte {
+	lines := splitHeaderFields(rawHeaderBlock)
+
 	origFromVals := parsed.Values("From")
+	if len(origFromVals) == 0 {
+		origFromVals = extractHeaderFieldValues(lines, "From")
+	}
 	rawOrigFrom := ""
 	if len(origFromVals) > 0 {
 		rawOrigFrom = strings.TrimSpace(origFromVals[0])
+	}
+
+	origReplyToVals := parsed.Values("Reply-To")
+	if len(origReplyToVals) == 0 {
+		origReplyToVals = extractHeaderFieldValues(lines, "Reply-To")
 	}
 
 	rewrittenFrom := buildRewrittenFromValue(rawOrigFrom, senderEmail)
@@ -561,13 +571,14 @@ func rewriteHeaderBlockFrom(rawHeaderBlock []byte, parsed textproto.MIMEHeader, 
 	var out bytes.Buffer
 	if rawOrigFrom != "" {
 		writeHeaderLine(&out, "X-Original-From", rawOrigFrom)
-		if len(parsed.Values("Reply-To")) == 0 {
-			writeHeaderLine(&out, "Reply-To", rawOrigFrom)
+	}
+	for _, rawReplyTo := range origReplyToVals {
+		if trimmed := strings.TrimSpace(rawReplyTo); trimmed != "" {
+			writeHeaderLine(&out, "X-Original-Reply-To", trimmed)
 		}
 	}
 
-	// Walk unfolded header fields while preserving non-From raw header lines intact.
-	lines := splitHeaderFields(rawHeaderBlock)
+	// Walk unfolded header fields while preserving non-From/Reply-To raw header lines intact.
 	replacedFrom := false
 	for _, field := range lines {
 		colon := bytes.IndexByte(field, ':')
@@ -580,6 +591,9 @@ func rewriteHeaderBlockFrom(rawHeaderBlock []byte, parsed textproto.MIMEHeader, 
 				}
 				continue
 			}
+			if strings.EqualFold(name, "Reply-To") {
+				continue
+			}
 		}
 		out.Write(field)
 		if !bytes.HasSuffix(field, []byte("\n")) {
@@ -590,6 +604,30 @@ func rewriteHeaderBlockFrom(rawHeaderBlock []byte, parsed textproto.MIMEHeader, 
 		writeHeaderLine(&out, "From", rewrittenFrom)
 	}
 	return out.Bytes()
+}
+
+func extractHeaderFieldValues(fields [][]byte, headerName string) []string {
+	var vals []string
+	for _, field := range fields {
+		colon := bytes.IndexByte(field, ':')
+		if colon <= 0 {
+			continue
+		}
+		if !strings.EqualFold(strings.TrimSpace(string(field[:colon])), headerName) {
+			continue
+		}
+		rawVal := strings.ReplaceAll(string(field[colon+1:]), "\r", "")
+		var parts []string
+		for _, line := range strings.Split(rawVal, "\n") {
+			if trimmed := strings.TrimSpace(line); trimmed != "" {
+				parts = append(parts, trimmed)
+			}
+		}
+		if joined := strings.Join(parts, " "); joined != "" {
+			vals = append(vals, joined)
+		}
+	}
+	return vals
 }
 
 func buildRewrittenFromValue(rawOrigFrom, senderEmail string) string {
